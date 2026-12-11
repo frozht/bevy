@@ -234,6 +234,17 @@ pub struct SurfaceData {
     texture_view_format: Option<TextureFormat>,
 }
 
+impl SurfaceData {
+    /// The window's `wgpu` surface.
+    ///
+    /// Use it to reach backend-specific surface APIs through [`wgpu::Surface::as_hal`], for
+    /// example vendor extensions that chain structures onto swapchain creation or present
+    /// (`VK_NV_low_latency2`, `VK_NV_present_metering`).
+    pub fn surface(&self) -> &wgpu::Surface<'static> {
+        &self.surface
+    }
+}
+
 /// (re)configures window surfaces, and obtains a swapchain texture for rendering.
 ///
 /// NOTE: `get_current_texture` in `prepare_windows` can take a long time if the GPU workload is
