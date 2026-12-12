@@ -47,6 +47,23 @@ use wgpu::{
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RenderGraph;
 
+/// Runs in [`render_system`] after the frame's last queue submit, just before the windows are
+/// presented (if it has been added to the render app; nothing runs otherwise).
+///
+/// For frame markers that must sit between a frame's final submit and its present, for example
+/// `VK_AMD_anti_lag`'s `VK_ANTI_LAG_STAGE_PRESENT_AMD`.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct PrePresent;
+
+/// Runs in [`render_system`] right after the windows are presented (if it has been added to the
+/// render app; nothing runs otherwise).
+///
+/// Without pipelined rendering this is the last thing a frame does before the window's events are
+/// read for the next one: the place for a low-latency wait before input, for example
+/// `VK_AMD_anti_lag`'s `VK_ANTI_LAG_STAGE_INPUT_AMD`.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct PostPresent;
+
 impl RenderGraph {
     pub fn base_schedule() -> Schedule {
         let mut schedule = Schedule::new(Self);
@@ -106,6 +123,8 @@ pub fn render_system(
         render_queue.submit([encoder.finish()]);
     }
 
+    let _ = world.try_run_schedule(PrePresent);
+
     {
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
@@ -133,6 +152,8 @@ pub fn render_system(
             tracy.frame_mark = true
         );
     }
+
+    let _ = world.try_run_schedule(PostPresent);
 
     crate::view::screenshot::collect_screenshots(world);
 }
