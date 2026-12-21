@@ -1,6 +1,6 @@
 [package]
 name = "bevy_fuzzy"
-version = "0.20.1"
+version = "0.20.0-dev"
 edition = "2024"
 description = "A small fuzzy matcher for Bevy tools such as inspectors, pickers and command palettes"
 homepage = "https://bevy.org"
