@@ -13,7 +13,10 @@ use core::{
 };
 use nonmax::NonMaxU32;
 use offset_allocator::{Allocation, Allocator};
-use wgpu::{BufferDescriptor, BufferSize, BufferUsages, CommandEncoderDescriptor, WriteOnly};
+use wgpu::{
+    util::StagingBelt, BufferDescriptor, BufferSize, BufferUsages, CommandEncoder,
+    CommandEncoderDescriptor, WriteOnly,
+};
 
 use crate::{
     render_resource::Buffer,
@@ -78,7 +81,16 @@ where
     /// Keys that were resident in a slab whose [`Buffer`] was replaced by growth since
     /// [`Self::clear_displaced_keys`] was last called.
     displaced_keys: Vec<I::Key>,
+
+    /// Recycled staging memory for [`Self::copy_element_data`].
+    staging_belt: Option<StagingBelt>,
+
+    /// The copies recorded since [`Self::flush_copies`] was last called.
+    copy_encoder: Option<CommandEncoder>,
 }
+
+/// The size of each of the staging belt's buffers, in bytes.
+const STAGING_CHUNK_SIZE: u64 = 1024 * 1024;
 
 /// Describes the type of the data that a [`SlabAllocator`] will store.
 ///
@@ -453,6 +465,10 @@ where
         layout: I::Layout,
         settings: &SlabAllocatorSettings,
     ) {
+        // An object rewritten at the same size stays where it is.
+        if self.allocator.reuse_allocation(key, data_byte_len, &layout) {
+            return;
+        }
         self.allocator
             .free_existing_allocation(key, &mut self.empty_slabs);
         self.allocator.allocate(
@@ -611,6 +627,8 @@ where
             slab_layouts: HashMap::default(),
             extra_buffer_usages: BufferUsages::empty(),
             displaced_keys: Vec::new(),
+            staging_belt: None,
+            copy_encoder: None,
         }
     }
 }
@@ -702,6 +720,44 @@ where
                 settings,
             );
         }
+    }
+
+    /// Marks the key's allocation as pending again if it takes exactly as many
+    /// slots as the new data needs. Returns false if it must be reallocated.
+    fn reuse_allocation(&mut self, key: &I::Key, data_byte_len: u64, layout: &I::Layout) -> bool {
+        let Some(slab_id) = self.key_to_slab.get(key) else {
+            return false;
+        };
+        let Some(Slab::General(slab)) = self.slabs.get_mut(slab_id) else {
+            return false;
+        };
+        if slab.element_layout != *layout {
+            return false;
+        }
+        let element_count = data_byte_len.div_ceil(layout.size()) as u32;
+        let slot_count = element_count.div_ceil(layout.elements_per_slot());
+        if slab
+            .resident_allocations
+            .get(key)
+            .is_none_or(|allocation| allocation.slot_count != slot_count)
+        {
+            return false;
+        }
+        let mut allocation = slab.resident_allocations.remove(key).unwrap();
+        allocation.padding = slot_count * layout.elements_per_slot() - element_count;
+        slab.pending_allocations.insert(key.clone(), allocation);
+        true
+    }
+
+    /// Submits the copies recorded by [`Self::copy_element_data`]. Call this
+    /// once after the frame's copies, before anything reads the slabs.
+    pub fn flush_copies(&mut self, render_queue: &RenderQueue) {
+        let (Some(belt), Some(encoder)) = (&mut self.staging_belt, self.copy_encoder.take()) else {
+            return;
+        };
+        belt.finish();
+        render_queue.submit([encoder.finish()]);
+        belt.recall();
     }
 
     /// Allocates space for data with the given slot size and layout in the
@@ -1013,7 +1069,6 @@ where
         len: usize,
         fill_data: impl Fn(WriteOnly<[u8]>),
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
     ) {
         let Some(slab_id) = self.key_to_slab.get(key) else {
             error!("Use-after-free: attempted to copy element data for an unallocated key");
@@ -1039,14 +1094,23 @@ where
                 // alignment requirements
                 if let Some(size) = BufferSize::new((len as u64).next_multiple_of(slot_size)) {
                     // Write the data in.
-                    if let Some(mut buffer) = render_queue.write_buffer_with(
+                    // (`RenderQueue::write_buffer_with` creates and maps a staging
+                    // buffer for every call; the belt shares and recycles them.)
+                    let belt = self.staging_belt.get_or_insert_with(|| {
+                        StagingBelt::new(render_device.wgpu_device().clone(), STAGING_CHUNK_SIZE)
+                    });
+                    let encoder = self.copy_encoder.get_or_insert_with(|| {
+                        render_device.create_command_encoder(&CommandEncoderDescriptor {
+                            label: Some("slab copy encoder"),
+                        })
+                    });
+                    let mut view = belt.write_buffer(
+                        encoder,
                         buffer,
                         allocated_range.allocation.offset as u64 * slot_size,
                         size,
-                    ) {
-                        let slice = buffer.slice(..len);
-                        fill_data(slice);
-                    }
+                    );
+                    fill_data(view.slice(..len));
                 }
 
                 // Mark the allocation as resident.
@@ -1296,7 +1360,7 @@ mod tests {
         stage.commit(device, queue);
 
         for key in keys {
-            allocator.copy_element_data(&key, byte_len as usize, |_| {}, device, queue);
+            allocator.copy_element_data(&key, byte_len as usize, |_| {}, device);
         }
     }
 

@@ -504,12 +504,13 @@ impl MeshAllocator {
             if vertex_buffer_size == 0 {
                 continue;
             }
-            self.copy_mesh_metadata(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
+            self.copy_mesh_metadata(mesh_id, mesh, render_device);
+            self.copy_mesh_vertex_data(mesh_id, mesh, render_device);
+            self.copy_mesh_index_data(mesh_id, mesh, render_device);
             #[cfg(feature = "morph")]
-            self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
+            self.copy_mesh_morph_target_data(mesh_id, mesh, render_device);
         }
+        self.flush_copies(render_queue);
     }
 
     /// Copies vertex array data from a mesh into the appropriate spot in the
@@ -519,7 +520,6 @@ impl MeshAllocator {
         mesh_id: &AssetId<Mesh>,
         mesh: &Mesh,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
     ) {
         const UV_RANGES_NONE: [Option<Aabb2d>; 2] = [None; 2];
         let metadata = match (mesh.final_aabb, mesh.final_uv_ranges) {
@@ -555,7 +555,6 @@ impl MeshAllocator {
             size_of::<MeshMetadata>(),
             |mut slice| slice.copy_from_slice(bytemuck::cast_slice(&[metadata])),
             render_device,
-            render_queue,
         );
     }
 
@@ -566,7 +565,6 @@ impl MeshAllocator {
         mesh_id: &AssetId<Mesh>,
         mesh: &Mesh,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
     ) {
         // Call the generic function.
         self.copy_element_data(
@@ -574,7 +572,6 @@ impl MeshAllocator {
             mesh.get_vertex_buffer_size(),
             |slice| mesh.write_packed_vertex_buffer_data(slice),
             render_device,
-            render_queue,
         );
     }
 
@@ -585,7 +582,6 @@ impl MeshAllocator {
         mesh_id: &AssetId<Mesh>,
         mesh: &Mesh,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
     ) {
         let Some(index_data) = mesh.get_index_buffer_bytes() else {
             return;
@@ -597,7 +593,6 @@ impl MeshAllocator {
             index_data.len(),
             |mut slice| slice.copy_from_slice(index_data),
             render_device,
-            render_queue,
         );
     }
 
@@ -609,7 +604,6 @@ impl MeshAllocator {
         mesh_id: &AssetId<Mesh>,
         mesh: &Mesh,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
     ) {
         let Some(morph_targets) = mesh.get_morph_targets() else {
             return;
@@ -621,7 +615,6 @@ impl MeshAllocator {
             size_of_val(morph_targets),
             |mut slice| slice.copy_from_slice(bytemuck::cast_slice(morph_targets)),
             render_device,
-            render_queue,
         );
     }
 
@@ -630,19 +623,34 @@ impl MeshAllocator {
     fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
         let mut deallocation_stage = self.slab_allocator.stage_deallocation();
 
-        // TODO: Consider explicitly reusing allocations for changed meshes of
-        // the same size
+        // A mesh extracted this frame (`added` holds every one of them, not only
+        // the new) keeps the allocations it still has data for: `allocate_meshes`
+        // reuses each in place if the size is unchanged and else frees it.
+        for (mesh_id, mesh) in &extracted_meshes.extracted {
+            // (A mesh with no vertices is allocated nothing.)
+            let empty = mesh.get_vertex_buffer_size() == 0;
+            if empty {
+                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
+            }
+            if empty || mesh.final_aabb.is_none() && mesh.final_uv_ranges.iter().all(Option::is_none)
+            {
+                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
+            }
+            if empty || mesh.indices().is_none() {
+                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
+            }
+            #[cfg(feature = "morph")]
+            if empty || mesh.get_morph_targets().is_none() {
+                deallocation_stage
+                    .free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
+            }
+        }
 
-        // Free every mesh that `allocate_meshes` is about to reallocate. Despite
-        // its name, `added` holds every mesh extracted this frame rather than only
-        // the new ones, so it's exactly that set. This catches a mesh
-        // removed from `Assets` and reinserted under the same ID, which arrives as
-        // `Removed` then `Added` and so never appears in `modified`.
         let meshes_to_free = extracted_meshes
             .removed
             .iter()
             .chain(extracted_meshes.modified.iter())
-            .chain(extracted_meshes.added.iter());
+            .filter(|mesh_id| !extracted_meshes.added.contains(*mesh_id));
 
         for mesh_id in meshes_to_free {
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
@@ -851,36 +859,36 @@ mod tests {
         extracted_meshes
     }
 
-    /// `free_meshes` must release meshes that are merely being re-extracted, not
-    /// only those flagged `removed` or `modified`.
+    /// A mesh rewritten at the same size keeps its place; at another size it moves, and
+    /// its old place isn't leaked.
     #[test]
-    fn free_meshes_releases_reextracted_meshes() {
+    fn rewriting_a_mesh_at_the_same_size_keeps_its_allocations() {
         let (render_device, render_queue) = create_dummy_device();
         let settings = MeshAllocatorSettings::default();
-        let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
+        let mut layouts = MeshVertexBufferLayouts::default();
         let mut mesh_allocator = mesh_allocator(true);
-
-        let mesh_id = mesh_id(1);
-        let extracted_meshes = extracted_mesh(mesh_id, test_mesh());
-
-        mesh_allocator.allocate_meshes(
-            &settings,
-            &extracted_meshes,
-            &mut mesh_vertex_buffer_layouts,
-            &render_device,
-            &render_queue,
-        );
-        assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
-
-        // Being present in `added` alone must be enough to release the previous
-        // allocation.
-        mesh_allocator.free_meshes(&extracted_meshes);
-
-        assert!(
-            mesh_allocator.key_to_slab.is_empty(),
-            "a re-extracted mesh was not freed, so its old allocation would leak"
-        );
-        assert_eq!(mesh_allocator.slab_count(), 0);
+        let mut rewrite = |id: u128, mesh: Mesh| {
+            let id = mesh_id(id);
+            let extracted = modified_mesh(id, mesh);
+            mesh_allocator.free_meshes(&extracted);
+            mesh_allocator.allocate_meshes(
+                &settings,
+                &extracted,
+                &mut layouts,
+                &render_device,
+                &render_queue,
+            );
+            mesh_allocator.mesh_vertex_slice(&id).unwrap().range
+        };
+        let first = rewrite(1, test_mesh());
+        rewrite(2, test_mesh());
+        assert_eq!(rewrite(1, test_mesh()), first);
+        let mut longer = test_mesh();
+        longer.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 128]);
+        let moved = rewrite(1, longer);
+        assert_eq!(moved.len(), 128);
+        assert_ne!(moved.start, first.start);
+        assert_eq!(rewrite(3, test_mesh()), first, "the old place is free again");
     }
 
     /// A mesh flagged `modified` must be freed even when it isn't re-extracted.
@@ -958,7 +966,9 @@ mod tests {
         ));
         assert_eq!(mesh_allocator.index_allocation_count(), 1);
 
-        mesh_allocator.free_meshes(&extracted_meshes);
+        let mut removed_meshes = ExtractedAssets::<RenderMesh>::default();
+        removed_meshes.removed.insert(mesh_id);
+        mesh_allocator.free_meshes(&removed_meshes);
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
