@@ -44,7 +44,7 @@ pub use render_layers::*;
 
 use bevy_app::{Plugin, PostUpdate, ValidateParentHasComponentPlugin};
 use bevy_asset::prelude::AssetChanged;
-use bevy_asset::{AssetEventSystems, Assets};
+use bevy_asset::{AssetEventSet, Assets};
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
@@ -516,7 +516,7 @@ impl Plugin for VisibilityPlugin {
                 (CalculateBounds)
                     .before(CheckVisibility)
                     .after(TransformSystems::Propagate)
-                    .after(AssetEventSystems)
+                    .after(AssetEventSet::of::<Mesh>())
                     .ambiguous_with(CalculateBounds)
                     .ambiguous_with(mark_3d_meshes_as_changed_if_their_assets_changed),
             )
@@ -1444,6 +1444,41 @@ mod test {
                 !app.world().resource::<ObservedChanged>().0,
                 "Frame 5: should NOT be changed"
             );
+        }
+    }
+
+    #[test]
+    fn changed_mesh_updates_its_bounds_in_the_same_frame() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy_asset::AssetPlugin::default(),
+            bevy_mesh::MeshPlugin,
+            bevy_transform::TransformPlugin,
+            VisibilityPlugin,
+        ));
+        let mesh_with_half_extent = |half_extent: f32| {
+            Mesh::new(
+                bevy_mesh::PrimitiveTopology::PointList,
+                bevy_asset::RenderAssetUsages::default(),
+            )
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[-half_extent; 3], [half_extent; 3]],
+            )
+        };
+
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let mesh = meshes.add(mesh_with_half_extent(1.0));
+        let entity = app.world_mut().spawn(Mesh3d(mesh.clone())).id();
+        app.update();
+
+        for half_extent in [2.0, 3.0] {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            *meshes.get_mut(&mesh).unwrap() = mesh_with_half_extent(half_extent);
+            app.update();
+            let aabb = app.world().get::<Aabb>(entity).unwrap();
+            assert_eq!(aabb.half_extents, bevy_math::Vec3A::splat(half_extent));
         }
     }
 }

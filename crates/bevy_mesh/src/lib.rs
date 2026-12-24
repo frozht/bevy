@@ -15,7 +15,7 @@ pub mod primitives;
 pub mod skinning;
 mod vertex;
 use bevy_app::{App, Plugin, PostUpdate};
-use bevy_asset::{AssetApp, AssetEventSystems};
+use bevy_asset::{AssetApp, AssetEventSet};
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bitflags::bitflags;
 pub use components::*;
@@ -71,7 +71,7 @@ impl Plugin for MeshPlugin {
                     mark_2d_meshes_as_changed_if_their_assets_changed,
                     mark_3d_meshes_as_changed_if_their_assets_changed,
                 )
-                    .after(AssetEventSystems),
+                    .after(AssetEventSet::of::<Mesh>()),
             );
     }
 }

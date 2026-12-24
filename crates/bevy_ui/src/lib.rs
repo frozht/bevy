@@ -282,7 +282,7 @@ fn build_text_interop(app: &mut App) {
             widget::text_system
                 .in_set(UiSystems::PostLayout)
                 .after(bevy_text::load_font_assets_into_font_collection)
-                .before(bevy_asset::AssetEventSystems)
+                .before(bevy_asset::AssetEventSet::of::<bevy_image::Image>())
                 // Text2d and bevy_ui text are entirely on separate entities
                 .ambiguous_with(bevy_sprite::update_text2d_layout)
                 .ambiguous_with(bevy_sprite::calculate_bounds_text2d),
@@ -309,7 +309,7 @@ fn build_text_interop(app: &mut App) {
                 // as editable_text_system or related systems could generate focus changes
                 // which should be processed ASAP.
                 .before(bevy_input_focus::InputFocusSystems::FocusChangeEvents)
-                .before(bevy_asset::AssetEventSystems)
+                .before(bevy_asset::AssetEventSet::of::<bevy_image::Image>())
                 .ambiguous_with(widget::text_system)
                 .ambiguous_with(bevy_sprite::update_text2d_layout)
                 .ambiguous_with(bevy_sprite::calculate_bounds_text2d),
@@ -336,4 +336,166 @@ fn build_text_interop(app: &mut App) {
             .after(UiSystems::Layout)
             .before(UiSystems::PostLayout),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::{AssetEvent, AssetEventSet, AssetEventSystems, AssetPlugin};
+    use bevy_camera::{
+        visibility::{calculate_bounds, VisibilityPlugin},
+        Camera, Camera2d, ComputedCameraValues, RenderTargetInfo,
+    };
+    use bevy_ecs::schedule::{
+        graph::Direction, InternedSystemSet, NodeId, Schedule, ScheduleBuildMetadata,
+    };
+    use bevy_image::{Image, ImagePlugin};
+    use bevy_math::UVec2;
+    use bevy_mesh::{mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, MeshPlugin};
+    use bevy_platform::collections::HashSet;
+    use bevy_sprite::SpritePlugin;
+    use bevy_text::{FontAtlasSet, TextPlugin};
+    use bevy_time::{Real, Time};
+    use bevy_transform::TransformPlugin;
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+            MeshPlugin,
+            TransformPlugin,
+            VisibilityPlugin,
+            TextPlugin,
+            SpritePlugin,
+            UiPlugin,
+        ))
+        .init_resource::<Time<Real>>();
+        app
+    }
+
+    /// Whether the built schedule runs a system in `before` before one in `after`, through any path
+    /// of sets, systems and automatically inserted sync points.
+    fn is_ordered(
+        schedule: &Schedule,
+        metadata: &ScheduleBuildMetadata,
+        before: InternedSystemSet,
+        after: InternedSystemSet,
+    ) -> bool {
+        let hierarchy = schedule.graph().hierarchy().graph();
+        let dependency = schedule.graph().dependency().graph();
+        let members = |set: InternedSystemSet| {
+            let key = schedule.graph().system_sets.get_key(set).unwrap();
+            let members: Vec<_> = hierarchy
+                .neighbors_directed(NodeId::Set(key), Direction::Outgoing)
+                .collect();
+            assert!(!members.is_empty(), "{set:?} is empty");
+            members
+        };
+
+        let mut reached = HashSet::<NodeId>::default();
+        let mut pending = members(before);
+        while let Some(node) = pending.pop() {
+            if !reached.insert(node) {
+                continue;
+            }
+            pending.extend(hierarchy.neighbors_directed(node, Direction::Outgoing));
+            // What runs after a set also runs after everything in that set.
+            let mut containing = vec![node];
+            while let Some(node) = containing.pop() {
+                pending.extend(dependency.neighbors_directed(node, Direction::Outgoing));
+                containing.extend(hierarchy.neighbors_directed(node, Direction::Incoming));
+            }
+            pending.extend(
+                metadata
+                    .edges_added_by_build_passes
+                    .iter()
+                    .filter(|(from, _)| NodeId::System(*from) == node)
+                    .map(|(_, to)| NodeId::System(*to)),
+            );
+        }
+        members(after).iter().any(|node| reached.contains(node))
+    }
+
+    #[test]
+    fn meshes_do_not_wait_for_text() {
+        fn before_all_events() {}
+        fn after_all_events() {}
+
+        let mut app = app();
+        app.add_systems(
+            PostUpdate,
+            (
+                before_all_events.before(AssetEventSystems),
+                after_all_events.after(AssetEventSystems),
+            ),
+        );
+        app.world_mut().schedule_scope(PostUpdate, |world, schedule| {
+            let metadata = schedule.initialize(world).unwrap().unwrap();
+            let is_ordered = |before, after| is_ordered(schedule, &metadata, before, after);
+
+            let image_events = AssetEventSet::of::<Image>().intern();
+            let mesh_events = AssetEventSet::of::<Mesh>().intern();
+            let before_all_events = before_all_events.into_system_set().intern();
+            let after_all_events = after_all_events.into_system_set().intern();
+            let text_systems = [
+                widget::text_system.into_system_set().intern(),
+                widget::update_editable_text_layout.into_system_set().intern(),
+                bevy_sprite::update_text2d_layout.into_system_set().intern(),
+            ];
+            let mesh_systems = [
+                calculate_bounds.into_system_set().intern(),
+                mark_3d_meshes_as_changed_if_their_assets_changed
+                    .into_system_set()
+                    .intern(),
+            ];
+
+            for text_system in text_systems {
+                assert!(is_ordered(text_system, image_events));
+                assert!(is_ordered(text_system, after_all_events));
+                assert!(!is_ordered(text_system, mesh_events));
+                for mesh_system in mesh_systems {
+                    assert!(!is_ordered(text_system, mesh_system));
+                }
+            }
+            for mesh_system in mesh_systems {
+                assert!(is_ordered(mesh_events, mesh_system));
+                assert!(is_ordered(before_all_events, mesh_system));
+            }
+        });
+    }
+
+    #[test]
+    fn glyph_images_send_their_events_in_the_same_frame() {
+        let mut app = app();
+        app.world_mut().spawn((
+            Camera2d,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::splat(1000),
+                        scale_factor: 1.0,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        app.world_mut().spawn(prelude::Text::new("text"));
+
+        // It takes more than one frame until the text is drawn. The messages accumulate, as only
+        // `PostUpdate` runs.
+        for _ in 0..4 {
+            app.world_mut().run_schedule(PostUpdate);
+            let events = app.world().resource::<Messages<AssetEvent<Image>>>();
+            for atlas in app.world().resource::<FontAtlasSet>().values().flatten() {
+                let id = atlas.texture.id();
+                assert!(events
+                    .iter_current_update_messages()
+                    .any(|event| event.is_added(id)));
+            }
+        }
+        assert!(!app.world().resource::<FontAtlasSet>().is_empty());
+    }
 }

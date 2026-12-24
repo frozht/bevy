@@ -681,7 +681,8 @@ impl AssetApp for App {
                 PostUpdate,
                 Assets::<A>::asset_events
                     .run_if(Assets::<A>::asset_events_condition)
-                    .in_set(AssetEventSystems),
+                    .in_set(AssetEventSystems)
+                    .in_set(AssetEventSet::of::<A>()),
             )
             .add_systems(
                 PreUpdate,
@@ -726,6 +727,21 @@ pub struct AssetTrackingSystems;
 /// [`Messages`]: bevy_ecs::message::Messages
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
 pub struct AssetEventSystems;
+
+/// The part of [`AssetEventSystems`] that handles a single asset type.
+///
+/// Prefer this for a system that writes or reacts to assets of a few known types. Ordering it
+/// against all of [`AssetEventSystems`] also orders it against every system that does the same for
+/// an unrelated asset type.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, SystemSet)]
+pub struct AssetEventSet(TypeId);
+
+impl AssetEventSet {
+    /// The set that applies the events of `A`.
+    pub fn of<A: Asset>() -> Self {
+        Self(TypeId::of::<A>())
+    }
+}
 
 #[cfg(test)]
 mod tests {

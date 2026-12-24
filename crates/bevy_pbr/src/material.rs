@@ -1,7 +1,7 @@
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::prelude::AssetChanged;
-use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
+use bevy_asset::{Asset, AssetEventSet, AssetId, AssetServer, UntypedAssetId};
 use bevy_camera::visibility::ViewVisibility;
 use bevy_core_pipeline::core_3d::TransparentSortingInfo3d;
 use bevy_core_pipeline::deferred::{AlphaMask3dDeferred, Opaque3dDeferred};
@@ -451,8 +451,9 @@ where
                 PostUpdate,
                 (
                     mark_meshes_as_changed_if_their_materials_changed::<M>.ambiguous_with_all(),
-                    check_entities_needing_specialization::<M>.after(AssetEventSystems),
+                    check_entities_needing_specialization::<M>,
                 )
+                    .after(AssetEventSet::of::<M>())
                     .after(mark_3d_meshes_as_changed_if_their_assets_changed),
             );
 
@@ -1838,6 +1839,55 @@ impl MaterialPropertiesExt for MaterialProperties {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changed_material_marks_its_meshes_in_the_same_frame() {
+        use super::*;
+        use bevy_app::TaskPoolPlugin;
+        use bevy_asset::{AssetPlugin, Assets};
+        use bevy_mesh::MeshPlugin;
+
+        #[derive(Resource, Default)]
+        struct ChangedMeshes(Vec<Entity>);
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            AssetPlugin::default(),
+            MeshPlugin,
+            MaterialPlugin::<StandardMaterial>::default(),
+        ))
+        .init_resource::<ChangedMeshes>()
+        .add_systems(
+            Last,
+            |changed: Query<Entity, Changed<Mesh3d>>, mut meshes: ResMut<ChangedMeshes>| {
+                meshes.0 = changed.iter().collect();
+            },
+        );
+
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let material = materials.add(StandardMaterial::default());
+        let entity = app
+            .world_mut()
+            .spawn((Mesh3d::default(), MeshMaterial3d(material.clone())))
+            .id();
+        app.update();
+
+        for metallic in [0.25, 0.5] {
+            app.update();
+            app.update();
+            assert!(app.world().resource::<ChangedMeshes>().0.is_empty());
+
+            let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            materials.get_mut(&material).unwrap().metallic = metallic;
+            app.update();
+            let specialization = app
+                .world()
+                .resource::<EntitiesNeedingSpecialization<StandardMaterial>>();
+            assert_eq!(specialization.changed, [entity]);
+            assert_eq!(app.world().resource::<ChangedMeshes>().0, [entity]);
+        }
+    }
+
     /// Extraction of [`RenderMaterialInstances`] into a test sub-app, without a
     /// GPU.
     mod material_instances {
