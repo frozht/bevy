@@ -261,6 +261,10 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     // hierarchical Z-buffer, then this mesh must be occluded, and we can skip
     // rendering it.
 @if(OCCLUSION_CULLING) {
+    // Never occlusion-cull meshes opted out of frustum culling (sky domes, dynamic
+    // emitters with stale AABBs, custom-depth 1P view-model meshes), matching
+    // @if(FRUSTUM_CULLING) above.
+    if ((current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
     let aabb_center = mesh_culling_data[input_index].aabb_center.xyz;
     let aabb_half_extents = mesh_culling_data[input_index].aabb_half_extents.xyz;
 
@@ -269,6 +273,11 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let max_f32 = bitcast<f32>(0x7f7fffffu);
     var aabb = vec4(max_f32, max_f32, -max_f32, -max_f32);
     var max_depth_view = -max_f32;
+    var any_behind = false;
+    @if(EARLY_PHASE)
+    let near_plane = previous_view_uniforms.clip_from_view[3][2];
+    @else   // EARLY_PHASE
+    let near_plane = view.clip_from_view[3][2];
 
     // Build up the AABB by taking each corner of this mesh's OBB, transforming
     // it, and updating the AABB and depth accordingly.
@@ -296,6 +305,13 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         @if(!EARLY_PHASE)
         let ndc_pos = position_world_to_ndc(world_pos);
 
+        // Skip occlusion test when a corner sits at or behind the near plane
+        // (perspective projection) to avoid negative-w division inverting UV bounds.
+        if (near_plane > 0.0 && view_pos.z >= -near_plane) {
+            any_behind = true;
+            break;
+        }
+
         let uv_pos = ndc_to_uv(ndc_pos.xy);
 
         // Update the AABB and maximum view-space depth.
@@ -303,6 +319,7 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         max_depth_view = max(max_depth_view, view_pos.z);
     }
 
+    if (!any_behind) {
     // Clip to the near plane to avoid the NDC depth becoming negative.
     @if(EARLY_PHASE)
     max_depth_view = min(-previous_view_uniforms.clip_from_view[3][2], max_depth_view);
@@ -345,6 +362,8 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 }
         // This mesh is culled. Skip it.
         return;
+    }
+    }
     }
 }
 
