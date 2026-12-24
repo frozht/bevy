@@ -434,6 +434,10 @@ impl Plugin for RenderPlugin {
             render_app.init_resource::<RenderScheduleOrder>();
             render_app.init_resource::<RenderAssetBytesPerFrameLimiter>();
             render_app.init_gpu_resource::<renderer::PendingCommandBuffers>();
+            #[cfg(all(not(target_family = "wasm"), feature = "multi_threaded"))]
+            if std::env::var_os("BEVY_FINISH_COMMANDS_EARLY").is_none_or(|value| value != "0") {
+                render_app.init_resource::<renderer::CommandFinisher>();
+            }
             render_app.insert_resource(sender);
             render_app.insert_resource(asset_server);
             render_app.insert_resource(RenderState::Initializing);

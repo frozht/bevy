@@ -1,9 +1,11 @@
+mod command_finisher;
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
 
+pub use command_finisher::CommandFinisher;
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
@@ -107,6 +109,10 @@ pub fn render_system(
 ) {
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
+
+    if let Some(finisher) = world.get_resource::<CommandFinisher>() {
+        finisher.set_render_thread();
+    }
 
     world.run_schedule(RenderGraph);
 
