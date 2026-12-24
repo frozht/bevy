@@ -14,16 +14,55 @@ use bevy_ecs::system::{
 };
 use bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy_ecs::world::DeferredWorld;
+use bevy_log::info;
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
+use bevy_platform::time::Instant;
 #[cfg(not(target_family = "wasm"))]
 use bevy_tasks::ComputeTaskPool;
-use core::marker::PhantomData;
+use core::{marker::PhantomData, time::Duration};
 use wgpu::CommandBuffer;
 
-#[derive(Default)]
 struct PendingCommandBuffersInner {
     commands: Vec<PendingCommandBuffer>,
+    finish_timer: Option<FinishTimer>,
+}
+
+/// Measures how long [`PendingCommandBuffers::finish`] holds up its caller.
+#[derive(Default)]
+struct FinishTimer {
+    waits: Vec<Duration>,
+    encoders: usize,
+    last: Option<Duration>,
+}
+
+impl FinishTimer {
+    /// The number of calls that are summarized in one log message.
+    const LOG_INTERVAL: usize = 1000;
+
+    fn record(&mut self, wait: Duration, encoders: usize) {
+        self.last = Some(wait);
+        self.waits.push(wait);
+        self.encoders += encoders;
+        if self.waits.len() < Self::LOG_INTERVAL {
+            return;
+        }
+
+        self.waits.sort_unstable();
+        let calls = self.waits.len();
+        let micros = |wait: Duration| wait.as_secs_f64() * 1e6;
+        info!(
+            "Waited for command encoders to finish: mean {:.0} us, p50 {:.0} us, p99 {:.0} us, \
+            max {:.0} us ({calls} calls, {:.1} encoders each)",
+            micros(self.waits.iter().sum::<Duration>()) / calls as f64,
+            micros(self.waits[calls / 2]),
+            micros(self.waits[calls * 99 / 100]),
+            micros(self.waits[calls - 1]),
+            self.encoders as f64 / calls as f64,
+        );
+        self.waits.clear();
+        self.encoders = 0;
+    }
 }
 
 enum PendingCommandBuffer {
@@ -38,13 +77,21 @@ enum PendingCommandBuffer {
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
+///
+/// Set the environment variable `BEVY_MEASURE_COMMAND_FINISH` to measure how long
+/// [`PendingCommandBuffers::finish`] holds up the render thread. A summary is logged every 1000
+/// calls, and the last wait is available from [`PendingCommandBuffers::last_finish_wait`].
 #[derive(Resource)]
 pub struct PendingCommandBuffers(WgpuPendingCommandBuffersInner);
 
 impl Default for PendingCommandBuffers {
     fn default() -> Self {
         Self(WgpuPendingCommandBuffersInner::new(
-            PendingCommandBuffersInner::default(),
+            PendingCommandBuffersInner {
+                commands: Vec::new(),
+                finish_timer: std::env::var_os("BEVY_MEASURE_COMMAND_FINISH")
+                    .map(|_| FinishTimer::default()),
+            },
         ))
     }
 }
@@ -75,17 +122,39 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
-        let commands = self.0.commands.drain(..);
+        let PendingCommandBuffersInner {
+            commands,
+            finish_timer,
+        } = &mut *self.0;
+
+        let encoders = commands
+            .iter()
+            .filter(|command| !matches!(command, PendingCommandBuffer::Buffer(_)))
+            .count();
+        // Without encoders there is nothing to finish, for example if this was called before.
+        let timer = finish_timer
+            .as_mut()
+            .filter(|_| encoders > 0)
+            .map(|timer| (timer, Instant::now()));
 
         #[cfg(target_family = "wasm")]
-        {
-            finish_sequential(commands)
+        let command_buffers = finish_sequential(commands.drain(..));
+        #[cfg(not(target_family = "wasm"))]
+        let command_buffers = finish_parallel(commands.drain(..));
+
+        if let Some((timer, start)) = timer {
+            timer.record(start.elapsed(), encoders);
         }
 
-        #[cfg(not(target_family = "wasm"))]
-        {
-            finish_parallel(commands)
-        }
+        command_buffers
+    }
+
+    /// How long the last [`PendingCommandBuffers::finish`] that had encoders to finish took.
+    ///
+    /// `None` unless the environment variable `BEVY_MEASURE_COMMAND_FINISH` is set. This isn't
+    /// meaningful on wasm, where encoders are finished while they are submitted.
+    pub fn last_finish_wait(&self) -> Option<Duration> {
+        self.0.finish_timer.as_ref()?.last
     }
 
     pub fn is_empty(&self) -> bool {
@@ -400,4 +469,33 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
 unsafe impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFilter + 'static>
     bevy_ecs::system::ReadOnlySystemParam for ViewQuery<'w, 's, D, F>
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::create_dummy_device;
+    use bevy_tasks::TaskPool;
+
+    #[test]
+    fn measures_only_calls_that_finish_encoders() {
+        ComputeTaskPool::get_or_init(TaskPool::new);
+        let (device, _queue) = create_dummy_device();
+        let mut pending = PendingCommandBuffers::default();
+        pending.0.finish_timer = Some(FinishTimer::default());
+
+        assert_eq!(pending.finish().count(), 0);
+        assert_eq!(pending.last_finish_wait(), None);
+
+        pending.push_encoder(device.create_command_encoder(&Default::default()), "test");
+        let command_buffers: Vec<_> = pending.finish().collect();
+        assert_eq!(command_buffers.len(), 1);
+        let wait = pending.last_finish_wait();
+        assert!(wait.is_some());
+
+        pending.push(command_buffers);
+        assert_eq!(pending.finish().count(), 1);
+        assert_eq!(pending.last_finish_wait(), wait);
+        assert_eq!(pending.0.finish_timer.as_ref().unwrap().waits.len(), 1);
+    }
 }
