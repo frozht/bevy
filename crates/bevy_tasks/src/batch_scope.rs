@@ -80,7 +80,7 @@ impl TaskPool {
                 *batch.lock().unwrap() = Batch::Done(result);
             }
         };
-        self.run_with_helpers(batches.len().saturating_sub(1), &run_batches, &run_batches);
+        self.run_with_helpers(batches.len().saturating_sub(1), &run_batches, run_batches);
 
         batches
             .into_iter()
