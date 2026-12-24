@@ -41,9 +41,9 @@ pub trait ParallelSlice<T: Sync>: AsRef<[T]> {
     {
         let slice = self.as_ref();
         let f = &f;
-        task_pool.scope(|scope| {
+        task_pool.batch_scope(|scope| {
             for (index, chunk) in slice.chunks(chunk_size).enumerate() {
-                scope.spawn(async move { f(index, chunk) });
+                scope.spawn(move || f(index, chunk));
             }
         })
     }
@@ -138,9 +138,9 @@ pub trait ParallelSliceMut<T: Send>: AsMut<[T]> {
     {
         let slice = self.as_mut();
         let f = &f;
-        task_pool.scope(|scope| {
+        task_pool.batch_scope(|scope| {
             for (index, chunk) in slice.chunks_mut(chunk_size).enumerate() {
-                scope.spawn(async move { f(index, chunk) });
+                scope.spawn(move || f(index, chunk));
             }
         })
     }

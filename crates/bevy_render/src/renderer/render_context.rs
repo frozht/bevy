@@ -118,7 +118,7 @@ fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
     let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
-    let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
+    let mut finished_encoders = ComputeTaskPool::get().batch_scope(|scope| {
         for (index, command) in commands.into_iter().enumerate() {
             match command {
                 PendingCommandBuffer::Buffer(command_buffer) => {
@@ -129,7 +129,7 @@ fn finish_parallel(
                     #[cfg(feature = "trace")]
                     name,
                 } => {
-                    scope.spawn(async move {
+                    scope.spawn(move || {
                         #[cfg(feature = "trace")]
                         let _span =
                             info_span!("finish_command_buffer", system = name.as_ref()).entered();

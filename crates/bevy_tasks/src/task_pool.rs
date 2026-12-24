@@ -1,9 +1,11 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::{
-    future::Future,
+    future::{poll_fn, Future},
     marker::PhantomData,
     mem::{self, DropGuard},
     panic::AssertUnwindSafe,
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
 };
 use std::{
     thread::{self, JoinHandle},
@@ -11,7 +13,8 @@ use std::{
 };
 
 use crate::executor::FallibleTask;
-use bevy_platform::sync::Arc;
+use atomic_waker::AtomicWaker;
+use bevy_platform::sync::{Arc, Mutex};
 use concurrent_queue::ConcurrentQueue;
 use futures_lite::FutureExt;
 
@@ -234,6 +237,9 @@ impl TaskPool {
     /// to spawn tasks. This function will await the completion of all tasks before returning.
     ///
     /// This is similar to [`thread::scope`] and `rayon::scope`.
+    ///
+    /// While waiting, this may also run unrelated tasks of the pool on the calling thread. Use
+    /// [`TaskPool::batch_scope`] for synchronous work that shouldn't be delayed by those.
     ///
     /// # Example
     ///
@@ -536,8 +542,8 @@ impl TaskPool {
     #[inline]
     async fn execute_scope<'scope, 'ticker, T>(
         scope_ticker: ThreadExecutorTicker<'scope, 'ticker>,
-        get_results: impl Future<Output = Vec<T>>,
-    ) -> Vec<T> {
+        get_results: impl Future<Output = T>,
+    ) -> T {
         let execute_forever = async {
             loop {
                 let tick_forever = async {
@@ -549,6 +555,53 @@ impl TaskPool {
             }
         };
         get_results.or(execute_forever).await
+    }
+
+    /// Runs `work` on this thread, while up to `max_helpers` workers of the pool each run `helper`.
+    ///
+    /// Returns once `work` and every `helper` that a worker has started are finished. A `helper`
+    /// that no worker has started by the time `work` is finished will not run, so `work` must be
+    /// able to do everything on its own.
+    #[expect(unsafe_code, reason = "Required to transmute lifetimes.")]
+    pub(crate) fn run_with_helpers(
+        &self,
+        max_helpers: usize,
+        helper: &(dyn Fn() + Sync),
+        work: impl FnOnce(),
+    ) {
+        let max_helpers = max_helpers.min(self.threads.len());
+        if max_helpers == 0 {
+            return work();
+        }
+
+        // SAFETY: This only changes the lifetime of the trait object behind a raw pointer.
+        // `Helpers::run` upholds that lifetime when it dereferences the pointer.
+        let helper = unsafe {
+            mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
+                helper,
+            )
+        };
+        let helpers = Arc::new(Helpers {
+            helper,
+            running: AtomicUsize::new(0),
+            waiter: AtomicWaker::new(),
+            panic_payload: Mutex::new(None),
+        });
+
+        {
+            // This also has to happen if `work` panics, as `helper` may borrow from our caller.
+            let _finish = DropGuard::new(&*helpers, Helpers::finish);
+            for _ in 0..max_helpers {
+                let helpers = helpers.clone();
+                self.spawn(async move { helpers.run() }).detach();
+            }
+            work();
+        }
+
+        let panic_payload = helpers.panic_payload.lock().unwrap().take();
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Spawns a static future onto the thread pool. The returned [`Task`] is a
@@ -620,6 +673,83 @@ impl Drop for TaskPool {
                 res.expect("Task thread panicked while executing.");
             }
         }
+    }
+}
+
+/// The state that [`TaskPool::run_with_helpers`] shares with the tasks it spawns.
+///
+/// These tasks can outlive the call, because the caller doesn't wait for those that have not
+/// started. They keep this alive, but may only use `helper` as long as the caller is waiting.
+struct Helpers {
+    /// Valid until [`Helpers::finish`] returns.
+    helper: *const (dyn Fn() + Sync),
+    /// The number of tasks that are running `helper`, plus [`Helpers::CLOSED`] once no more may
+    /// start.
+    running: AtomicUsize,
+    /// Woken when the last running task finishes after [`Helpers::CLOSED`] is set.
+    waiter: AtomicWaker,
+    panic_payload: Mutex<Option<Box<dyn core::any::Any + Send>>>,
+}
+
+// SAFETY: `helper` points to a `Sync` closure, which is only ever used by shared reference. All
+// other fields are `Send`.
+#[expect(unsafe_code, reason = "Required to share a raw pointer.")]
+unsafe impl Send for Helpers {}
+
+// SAFETY: `helper` points to a `Sync` closure, which is only ever used by shared reference. All
+// other fields are `Sync`.
+#[expect(unsafe_code, reason = "Required to share a raw pointer.")]
+unsafe impl Sync for Helpers {}
+
+impl Helpers {
+    const CLOSED: usize = 1 << (usize::BITS - 1);
+
+    /// Runs `helper`, unless [`Helpers::finish`] was called before.
+    #[expect(unsafe_code, reason = "Required to dereference a raw pointer.")]
+    fn run(&self) {
+        let started = self
+            .running
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |running| {
+                (running & Self::CLOSED == 0).then_some(running + 1)
+            });
+        if started.is_err() {
+            return;
+        }
+        let _stop = DropGuard::new((), |()| {
+            if self.running.fetch_sub(1, Ordering::Release) == Self::CLOSED + 1 {
+                self.waiter.wake();
+            }
+        });
+
+        // SAFETY: `running` was incremented before `CLOSED` was set, and `_stop` only decrements it
+        // after the last use of this reference. `finish` doesn't return before that, and the
+        // closure is valid until `finish` returns.
+        let helper = unsafe { &*self.helper };
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(helper)) {
+            *self.panic_payload.lock().unwrap() = Some(payload);
+        }
+    }
+
+    /// Prevents more tasks from running `helper`, and waits for those that are.
+    fn finish(&self) {
+        // `Acquire` pairs with the `Release` in `run`, to see everything that `helper` has written.
+        if self.running.fetch_or(Self::CLOSED, Ordering::Acquire) == 0 {
+            return;
+        }
+        let finished = poll_fn(|cx| {
+            self.waiter.register(cx.waker());
+            if self.running.load(Ordering::Acquire) == Self::CLOSED {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        // `helper` could depend on tasks that only this thread can run, so keep running those. Don't
+        // run tasks that any thread can run, as they could take much longer than `helper`.
+        TaskPool::THREAD_EXECUTOR.with(|scope_executor| {
+            let scope_ticker = scope_executor.ticker().unwrap();
+            block_on(TaskPool::execute_scope(scope_ticker, finished));
+        });
     }
 }
 
@@ -706,8 +836,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    use std::sync::Barrier;
+    use core::sync::atomic::{AtomicBool, AtomicI32};
+    use std::sync::{Barrier, OnceLock};
 
     #[test]
     fn test_spawn() {
@@ -954,5 +1084,106 @@ mod tests {
         });
 
         assert_eq!(count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn batch_scope_ignores_queued_and_running_tasks() {
+        let pool = TaskPoolBuilder::new().num_threads(2).build();
+        let started = Arc::new(Barrier::new(3));
+        let release = Arc::new(Barrier::new(3));
+
+        // Occupy all workers, then queue another task ahead of the batches.
+        for _ in 0..2 {
+            let (started, release) = (started.clone(), release.clone());
+            pool.spawn(async move {
+                started.wait();
+                release.wait();
+            })
+            .detach();
+        }
+        started.wait();
+        let queued_ran_on = Arc::new(OnceLock::new());
+        let ran_on = queued_ran_on.clone();
+        let queued = pool.spawn(async move { ran_on.set(thread::current().id()).unwrap() });
+
+        // This returns although the workers are still blocked.
+        let results = pool.batch_scope(|scope| (0..100).for_each(|i| scope.spawn(move || i)));
+        let queued_ran_early = queued_ran_on.get().is_some();
+
+        // Don't panic before the workers are released, or dropping the pool would block forever.
+        release.wait();
+        assert!(!queued_ran_early);
+        assert!(results.into_iter().eq(0..100));
+        block_on(queued);
+        assert_ne!(queued_ran_on.get(), Some(&thread::current().id()));
+    }
+
+    #[test]
+    fn batch_scope_waits_for_workers() {
+        let pool = TaskPool::new();
+        let caller = thread::current().id();
+
+        // Both batches wait for each other, so one of them has to run on a worker.
+        let run = |panic_on_worker: bool| {
+            let both_started = &Barrier::new(2);
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                pool.batch_scope(|scope| {
+                    for _ in 0..2 {
+                        scope.spawn(move || {
+                            both_started.wait();
+                            let on_worker = thread::current().id() != caller;
+                            assert!(!(on_worker && panic_on_worker), "worker panicked");
+                            on_worker
+                        });
+                    }
+                })
+            }))
+        };
+
+        let mut on_worker = run(false).unwrap();
+        on_worker.sort_unstable();
+        assert_eq!(on_worker, [false, true]);
+
+        let payload = run(true).unwrap_err();
+        assert_eq!(payload.downcast_ref(), Some(&"worker panicked"));
+        assert_eq!(run(false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_scope_runs_tasks_of_the_calling_thread() {
+        let pool = &TaskPool::new();
+        let caller = thread::current().id();
+        let main_thread_executor = TaskPool::get_thread_executor();
+        let main_thread_executor = &*main_thread_executor;
+        let both_started = &Barrier::new(2);
+
+        // The batch on the worker needs the calling thread to run a task, which is what a schedule
+        // with systems that are not `Send` does.
+        let ran_on = pool.batch_scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(move || {
+                    both_started.wait();
+                    if thread::current().id() == caller {
+                        return caller;
+                    }
+                    pool.scope_with_executor(false, Some(main_thread_executor), |scope| {
+                        scope.spawn_on_external(async { thread::current().id() });
+                    })[0]
+                });
+            }
+        });
+        assert_eq!(ran_on, [caller; 2]);
+    }
+
+    #[test]
+    fn batch_scope_without_workers() {
+        // `TaskPoolBuilder` always adds workers in tests.
+        let pool = TaskPool {
+            executor: Arc::new(crate::executor::Executor::new()),
+            threads: Vec::new(),
+            shutdown_tx: async_channel::unbounded().0,
+        };
+        let results = pool.batch_scope(|scope| (0..10).for_each(|i| scope.spawn(move || i)));
+        assert!(results.into_iter().eq(0..10));
     }
 }

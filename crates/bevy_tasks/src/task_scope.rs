@@ -288,17 +288,17 @@ pub fn task_scope<TS, TP, W, R>(
             worker_hook(worker);
         };
 
+        // All workers but the first one, which is run locally. That one can do all of the work if no
+        // thread of the pool is free to run the others.
         let task_pool = task_pool();
-        task_pool.scope(|s| {
+        let max_helpers = task_pool.thread_num().saturating_sub(1);
+        task_pool.run_with_helpers(max_helpers, &run_worker, || {
             // Sending the tasks is considered a task itself and needs to keep the workers running.
             inflight_tasks.fetch_add(1, Ordering::Relaxed);
 
             let guard = DropGuard::new((), |()| {
                 mark_inflight_task_completed(&queue, &inflight_tasks);
             });
-
-            // Spawn all workers but the first one, which is run locally.
-            (1..task_pool.thread_num()).for_each(|_| s.spawn(async { run_worker() }));
 
             // Produce here the rest of the chunks, so that the workers can start processing
             // before all chunks are sent.

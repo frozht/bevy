@@ -179,6 +179,16 @@ impl TaskPool {
             .collect()
     }
 
+    /// Runs `work`. There are no other threads that could run `helper`.
+    pub(crate) fn run_with_helpers(
+        &self,
+        _max_helpers: usize,
+        _helper: &(dyn Fn() + Sync),
+        work: impl FnOnce(),
+    ) {
+        work();
+    }
+
     /// Spawns a static future onto the thread pool. The returned Task is a future, which can be polled
     /// to retrieve the output of the original future. Dropping the task will attempt to cancel it.
     /// It can also be "detached", allowing it to continue running without having to be polled by the

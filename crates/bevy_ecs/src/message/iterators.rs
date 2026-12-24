@@ -238,10 +238,10 @@ impl<'a, M: Message> MessageParIter<'a, M> {
             let chunks = self.slices.map(|s| s.chunks_exact(batch_size));
             let remainders = chunks.each_ref().map(core::slice::ChunksExact::remainder);
 
-            pool.scope(|scope| {
+            pool.batch_scope(|scope| {
                 for batch in chunks.into_iter().flatten().chain(remainders) {
                     let func = func.clone();
-                    scope.spawn(async move {
+                    scope.spawn(move || {
                         for message_instance in batch {
                             func(&message_instance.message, message_instance.message_id);
                         }

@@ -241,10 +241,10 @@ impl<'a, M: Message> MessageMutParIter<'a, M> {
                 .calc_batch_size(|| self.len(), thread_count);
             let chunks = self.slices.map(|s| s.chunks_mut(batch_size));
 
-            pool.scope(|scope| {
+            pool.batch_scope(|scope| {
                 for batch in chunks.into_iter().flatten() {
                     let func = func.clone();
-                    scope.spawn(async move {
+                    scope.spawn(move || {
                         for message_instance in batch {
                             func(&mut message_instance.message, message_instance.message_id);
                         }

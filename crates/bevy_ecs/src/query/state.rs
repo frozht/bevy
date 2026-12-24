@@ -1682,7 +1682,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
         use arrayvec::ArrayVec;
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        bevy_tasks::ComputeTaskPool::get().batch_scope(|scope| {
             // SAFETY: We only access table data that has been registered in `self.component_access`.
             let tables = unsafe { &world.storages().tables };
             let archetypes = world.archetypes();
@@ -1697,7 +1697,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                 let queue = core::mem::take(queue);
                 let mut func = func.clone();
                 let init_accum = init_accum.clone();
-                scope.spawn(async move {
+                scope.spawn(move || {
                     #[cfg(feature = "trace")]
                     let _span = self.par_iter_span.enter();
                     let mut iter = self
@@ -1717,7 +1717,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                     let init_accum = init_accum.clone();
                     let len = batch_size.min(count - offset);
                     let batch = offset..offset + len;
-                    scope.spawn(async move {
+                    scope.spawn(move || {
                         #[cfg(feature = "trace")]
                         let _span = self.par_iter_span.enter();
                         let accum = init_accum();
@@ -1785,7 +1785,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         world: UnsafeWorldCell<'w>,
         entity_list: &UniqueEntityEquivalentSlice<E>,
         batch_size: u32,
-        mut func: FN,
+        func: FN,
         last_run: Tick,
         this_run: Tick,
     ) where
@@ -1798,14 +1798,11 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter,QueryState::par_fold_init_unchecked_manual
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
-            let chunks = entity_list.chunks_exact(batch_size as usize);
-            let remainder = chunks.remainder();
-
-            for batch in chunks {
+        bevy_tasks::ComputeTaskPool::get().batch_scope(|scope| {
+            for batch in entity_list.chunks(batch_size as usize) {
                 let mut func = func.clone();
                 let init_accum = init_accum.clone();
-                scope.spawn(async move {
+                scope.spawn(move || {
                     #[cfg(feature = "trace")]
                     let _span = self.par_iter_span.enter();
                     let accum = init_accum();
@@ -1814,13 +1811,6 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                         .fold(accum, &mut func);
                 });
             }
-
-            #[cfg(feature = "trace")]
-            let _span = self.par_iter_span.enter();
-            let accum = init_accum();
-            self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                .iter_many_unique_inner(remainder)
-                .fold(accum, &mut func);
         });
     }
 
@@ -1845,7 +1835,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // them into a batch.
         const MAX_TABLES_PER_BATCH: usize = 32;
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        bevy_tasks::ComputeTaskPool::get().batch_scope(|scope| {
             use core::ops::Range;
 
             use smallvec::SmallVec;
@@ -1865,7 +1855,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             // Submits a full batch.
             let submit_batch_queue = |queue: SmallVec<[(TableId, Range<u32>); 4]>| {
                 let (func, init_accum) = (func.clone(), init_accum.clone());
-                scope.spawn(async move {
+                scope.spawn(move || {
                     #[cfg(feature = "trace")]
                     let _span = self.par_iter_span.enter();
                     // SAFETY: Contiguous iteration can only process tables, so
@@ -1955,7 +1945,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
         world: UnsafeWorldCell<'w>,
         entity_list: &[E],
         batch_size: u32,
-        mut func: FN,
+        func: FN,
         last_run: Tick,
         this_run: Tick,
     ) where
@@ -1967,14 +1957,11 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter, QueryState::par_fold_init_unchecked_manual
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
-            let chunks = entity_list.chunks_exact(batch_size as usize);
-            let remainder = chunks.remainder();
-
-            for batch in chunks {
+        bevy_tasks::ComputeTaskPool::get().batch_scope(|scope| {
+            for batch in entity_list.chunks(batch_size as usize) {
                 let mut func = func.clone();
                 let init_accum = init_accum.clone();
-                scope.spawn(async move {
+                scope.spawn(move || {
                     #[cfg(feature = "trace")]
                     let _span = self.par_iter_span.enter();
                     let accum = init_accum();
@@ -1983,13 +1970,6 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
                         .fold(accum, &mut func);
                 });
             }
-
-            #[cfg(feature = "trace")]
-            let _span = self.par_iter_span.enter();
-            let accum = init_accum();
-            self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                .iter_many_inner(remainder)
-                .fold(accum, &mut func);
         });
     }
 }

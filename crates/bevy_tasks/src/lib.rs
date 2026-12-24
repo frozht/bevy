@@ -63,6 +63,7 @@ use alloc::boxed::Box;
 pub type BoxedFuture<'a, T> = core::pin::Pin<Box<dyn ConditionalSendFuture<Output = T> + 'a>>;
 
 // Modules
+mod batch_scope;
 mod executor;
 pub mod futures;
 mod iter;
@@ -78,6 +79,7 @@ cfg::async_executor! {
 
 // Exports
 pub use async_task::Task;
+pub use batch_scope::BatchScope;
 pub use iter::ParallelIterator;
 pub use slice::{ParallelSlice, ParallelSliceMut};
 pub use task_scope::{task_scope, TaskRunner, TaskScope, TaskWorker};
