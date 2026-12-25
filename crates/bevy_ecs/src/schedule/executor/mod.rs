@@ -1,4 +1,6 @@
 #[cfg(feature = "std")]
+mod inline_systems;
+#[cfg(feature = "std")]
 mod multi_threaded;
 mod single_threaded;
 
@@ -9,7 +11,13 @@ use core::any::TypeId;
 pub use self::single_threaded::SingleThreadedExecutor;
 
 #[cfg(feature = "std")]
-pub use self::multi_threaded::{MainThreadExecutor, MultiThreadedExecutor};
+pub use self::{
+    inline_systems::{
+        inline_systems_enabled, set_inline_systems_enabled, INLINE_SYSTEMS_BATCH_NS,
+        INLINE_SYSTEMS_BUDGET_NS, INLINE_SYSTEMS_LIMIT_NS,
+    },
+    multi_threaded::{MainThreadExecutor, MultiThreadedExecutor},
+};
 
 pub use fixedbitset::FixedBitSet;
 

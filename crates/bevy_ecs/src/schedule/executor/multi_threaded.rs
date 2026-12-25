@@ -1,11 +1,14 @@
 use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::cell::SyncUnsafeCell;
-use bevy_platform::sync::Arc;
+use bevy_platform::{sync::Arc, time::Instant};
 use bevy_tasks::{ComputeTaskPool, Scope, TaskPool, ThreadExecutor};
 use concurrent_queue::ConcurrentQueue;
 use core::{any::Any, panic::AssertUnwindSafe};
 use fixedbitset::FixedBitSet;
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    sync::{Mutex, MutexGuard},
+    thread::{self, ThreadId},
+};
 
 #[cfg(feature = "trace")]
 use tracing::{info_span, Span};
@@ -22,7 +25,13 @@ use crate::{
 #[cfg(feature = "hotpatching")]
 use crate::{prelude::DetectChanges, HotPatchChanges};
 
-use super::__rust_begin_short_backtrace;
+use super::{
+    __rust_begin_short_backtrace,
+    inline_systems::{
+        inline_systems_enabled, InSystem, InlineRun, InlineSettings, Placement, RunTimes,
+        ThreadRole,
+    },
+};
 
 /// Borrowed data used by the [`MultiThreadedExecutor`].
 struct Environment<'env, 'sys> {
@@ -30,6 +39,12 @@ struct Environment<'env, 'sys> {
     systems: &'sys [SyncUnsafeCell<SystemWithAccess>],
     conditions: SyncUnsafeCell<Conditions<'sys>>,
     world_cell: UnsafeWorldCell<'env>,
+    /// Set if threads may run systems that they find ready by themselves.
+    inline_settings: Option<InlineSettings>,
+    /// The thread that runs the schedule.
+    scope_thread: ThreadId,
+    /// The executor for systems with non-`Send` access, if it isn't the one of the scope's thread.
+    other_local_executor: Option<&'env ThreadExecutor<'static>>,
 }
 
 struct Conditions<'a> {
@@ -44,7 +59,12 @@ impl<'env, 'sys> Environment<'env, 'sys> {
         executor: &'env MultiThreadedExecutor,
         schedule: &'sys mut SystemSchedule,
         world: &'env mut World,
+        local_executor: Option<&'env ThreadExecutor<'static>>,
     ) -> Self {
+        let inline_settings = inline_systems_enabled().then(InlineSettings::load);
+        #[cfg(test)]
+        let inline_settings = executor.inline_settings.unwrap_or(inline_settings);
+
         Environment {
             executor,
             systems: SyncUnsafeCell::from_mut(schedule.systems.as_mut_slice()).as_slice_of_cells(),
@@ -55,6 +75,25 @@ impl<'env, 'sys> Environment<'env, 'sys> {
                 systems_in_sets_with_conditions: &schedule.systems_in_sets_with_conditions,
             }),
             world_cell: world.as_unsafe_world_cell(),
+            inline_settings,
+            scope_thread: thread::current().id(),
+            other_local_executor: local_executor.filter(|executor| !executor.is_current_thread()),
+        }
+    }
+
+    /// What the current thread may do for this schedule.
+    fn thread_role(&self) -> ThreadRole {
+        if InSystem::get() {
+            ThreadRole::Busy
+        } else if thread::current().id() == self.scope_thread {
+            ThreadRole::Scope
+        } else if self
+            .other_local_executor
+            .is_some_and(ThreadExecutor::is_current_thread)
+        {
+            ThreadRole::Busy
+        } else {
+            ThreadRole::Worker
         }
     }
 }
@@ -93,6 +132,14 @@ pub struct MultiThreadedExecutor {
     /// When set, tells the executor that a thread has panicked.
     panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
     starting_systems: FixedBitSet,
+    /// How long the systems take, to decide where to run them.
+    run_times: RunTimes,
+    /// Overrides the settings that are shared by all tests.
+    #[cfg(test)]
+    inline_settings: Option<Option<InlineSettings>>,
+    /// The number of tasks that were spawned for systems.
+    #[cfg(test)]
+    spawned_tasks: Arc<core::sync::atomic::AtomicUsize>,
     /// Cached tracing span
     #[cfg(feature = "trace")]
     executor_span: Span,
@@ -155,6 +202,7 @@ impl SystemExecutor for MultiThreadedExecutor {
 
         self.system_completion = ConcurrentQueue::bounded(sys_count.max(1));
         self.starting_systems = FixedBitSet::with_capacity(sys_count);
+        self.run_times = RunTimes::new(sys_count);
         state.evaluated_sets = FixedBitSet::with_capacity(set_count);
         state.ready_systems = FixedBitSet::with_capacity(sys_count);
         state.ready_systems_copy = FixedBitSet::with_capacity(sys_count);
@@ -269,12 +317,22 @@ impl SystemExecutor for MultiThreadedExecutor {
             .map(|e| e.0.clone());
         let thread_executor = thread_executor.as_deref();
 
-        let environment = &Environment::new(self, schedule, world);
+        let environment = &Environment::new(self, schedule, world, thread_executor);
 
-        ComputeTaskPool::get_or_init(TaskPool::default).scope_with_executor(
-            false,
-            thread_executor,
-            |scope| {
+        let task_pool = ComputeTaskPool::get_or_init(TaskPool::default);
+        // This schedule can run inside of a system of another one, but that is not relevant for it.
+        let not_in_system = InSystem::set(false);
+        if environment.inline_settings.is_some() {
+            task_pool.scope_with_executor_single_wake(false, thread_executor, |scope| {
+                let context = Context {
+                    environment,
+                    scope,
+                    error_handler,
+                };
+                context.run_inline(Vec::new());
+            });
+        } else {
+            task_pool.scope_with_executor(false, thread_executor, |scope| {
                 let context = Context {
                     environment,
                     scope,
@@ -283,9 +341,10 @@ impl SystemExecutor for MultiThreadedExecutor {
 
                 // The first tick won't need to process finished systems, but we still need to run the loop in
                 // tick_executor() in case a system completes while the first tick still holds the mutex.
-                context.tick_executor();
-            },
-        );
+                context.tick_executor(None);
+            });
+        }
+        drop(not_in_system);
 
         // End the borrows of self and world in environment by copying out the reference to systems.
         let systems = environment.systems;
@@ -321,7 +380,18 @@ impl SystemExecutor for MultiThreadedExecutor {
 }
 
 impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
+    /// Reports a system as completed, and starts those that are ready now.
     fn system_completed(&self, system_index: usize, res: Result<(), Box<dyn Any + Send>>) {
+        self.report_completion(system_index, res);
+        if self.environment.inline_settings.is_some() {
+            self.run_inline(Vec::new());
+        } else {
+            self.tick_executor(None);
+        }
+    }
+
+    /// Reports a system as completed. The current thread has to tick the executor after this.
+    fn report_completion(&self, system_index: usize, res: Result<(), Box<dyn Any + Send>>) {
         // tell the executor that the system finished
         self.environment
             .executor
@@ -333,7 +403,57 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
             let mut panic_payload = self.environment.executor.panic_payload.lock().unwrap();
             *panic_payload = Some(payload);
         }
-        self.tick_executor();
+    }
+
+    /// Runs the systems in `claimed`, and then those that the current thread finds ready and that
+    /// aren't worth waking another thread. Tasks are spawned for the others.
+    ///
+    /// `claimed` must consist of systems that the executor state lists as running, but which are
+    /// not. Without any, this starts by looking for ready systems.
+    fn run_inline(&self, claimed: Vec<usize>) {
+        let Some(settings) = self.environment.inline_settings else {
+            unreachable!("systems only run inline if there are settings for it");
+        };
+        let mut run = InlineRun::new(settings, self.environment.thread_role(), claimed);
+        if !run.has_next_system() {
+            self.tick_executor(Some(&mut run));
+        }
+        while let Some(system_index) = run.next_system() {
+            let start = Instant::now();
+            // SAFETY: The system was claimed for this thread, so it isn't running, and no systems
+            // with conflicting access are. Exclusive systems are never claimed for an `InlineRun`.
+            let res = unsafe { self.run_system(system_index) };
+            let end = Instant::now();
+            run.ran(start, end);
+            self.environment
+                .executor
+                .run_times
+                .record(system_index, end - start);
+            self.report_completion(system_index, res);
+            self.tick_executor(Some(&mut run));
+        }
+    }
+
+    /// # Safety
+    /// - The system must not be running or exclusive.
+    /// - `world_cell` must have permission to access the world data used by the system.
+    unsafe fn run_system(&self, system_index: usize) -> Result<(), Box<dyn Any + Send>> {
+        let _in_system = InSystem::set(true);
+        handle_errors(
+            |system| {
+                // SAFETY:
+                // - The caller ensures that we have permission to
+                // access the world data used by the system.
+                // - `is_exclusive` returned false
+                unsafe {
+                    __rust_begin_short_backtrace::run_unsafe(system, self.environment.world_cell)
+                }
+            },
+            // SAFETY: this system is not running, no other reference exists
+            unsafe { &mut (*self.environment.systems[system_index].get()).system },
+            self.error_handler,
+            "System panicked",
+        )
     }
 
     #[expect(
@@ -348,7 +468,11 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
         Some((conditions, guard))
     }
 
-    fn tick_executor(&self) {
+    /// Handles completed systems, and starts those that are ready.
+    ///
+    /// If `inline_run` is set, some of them are added to it. The caller then has to run these and
+    /// tick the executor again after each, even if another thread holds the lock at the moment.
+    fn tick_executor(&self, mut inline_run: Option<&mut InlineRun>) {
         // Ensure that the executor handles any events pushed to the system_completion queue by this thread.
         // If this thread acquires the lock, the executor runs after the push() and they are processed.
         // If this thread does not acquire the lock, then the is_empty() check on the other thread runs
@@ -358,7 +482,7 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
             let Some((conditions, mut guard)) = self.try_lock() else {
                 return;
             };
-            guard.tick(self, conditions);
+            guard.tick(self, conditions, inline_run.as_deref_mut());
             // Make sure we drop the guard before checking system_completion.is_empty(), or we could lose events.
             drop(guard);
             if self.environment.executor.system_completion.is_empty() {
@@ -377,11 +501,22 @@ impl MultiThreadedExecutor {
             state: Mutex::new(ExecutorState::new()),
             system_completion: ConcurrentQueue::unbounded(),
             starting_systems: FixedBitSet::new(),
+            run_times: RunTimes::default(),
+            #[cfg(test)]
+            inline_settings: None,
+            #[cfg(test)]
+            spawned_tasks: Arc::default(),
             apply_final_deferred: true,
             panic_payload: Mutex::new(None),
             #[cfg(feature = "trace")]
             executor_span: info_span!("multithreaded executor"),
         }
+    }
+
+    #[cfg(test)]
+    fn count_spawned_task(&self) {
+        self.spawned_tasks
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -404,7 +539,12 @@ impl ExecutorState {
         }
     }
 
-    fn tick(&mut self, context: &Context, conditions: &mut Conditions) {
+    fn tick(
+        &mut self,
+        context: &Context,
+        conditions: &mut Conditions,
+        inline_run: Option<&mut InlineRun>,
+    ) {
         #[cfg(feature = "trace")]
         let _span = context.environment.executor.executor_span.enter();
 
@@ -416,7 +556,7 @@ impl ExecutorState {
         // - `finish_system_and_handle_dependents` has updated the currently running systems.
         // - `rebuild_active_access` locks access for all currently running systems.
         unsafe {
-            self.spawn_system_tasks(context, conditions);
+            self.spawn_system_tasks(context, conditions, inline_run);
         }
     }
 
@@ -425,9 +565,19 @@ impl ExecutorState {
     ///   have been mutably borrowed (such as the systems currently running).
     /// - `world_cell` must have permission to access all world data (not counting
     ///   any world data that is claimed by systems currently running on this executor).
-    unsafe fn spawn_system_tasks(&mut self, context: &Context, conditions: &mut Conditions) {
+    unsafe fn spawn_system_tasks(
+        &mut self,
+        context: &Context,
+        conditions: &mut Conditions,
+        mut inline_run: Option<&mut InlineRun>,
+    ) {
         if self.exclusive_running {
             return;
+        }
+
+        let run_times = &context.environment.executor.run_times;
+        if let Some(inline_run) = &mut inline_run {
+            inline_run.update_room(run_times);
         }
 
         #[cfg(feature = "hotpatching")]
@@ -513,6 +663,13 @@ impl ExecutorState {
                     break;
                 }
 
+                if let Some(inline_run) = &mut inline_run
+                    && self.system_task_metadata[system_index].is_send
+                    && inline_run.place(system_index, run_times) == Placement::Taken
+                {
+                    continue;
+                }
+
                 // SAFETY:
                 // - Caller ensured no other reference to this system exists.
                 // - `system_task_metadata[system_index].is_exclusive` is `false`,
@@ -526,6 +683,47 @@ impl ExecutorState {
 
         // give back
         self.ready_systems_copy = ready_systems;
+
+        if let Some(inline_run) = inline_run {
+            // SAFETY: The systems that `inline_run` took are neither exclusive nor running, and
+            // `can_run` returned true for them, so no systems with conflicting access are running.
+            unsafe {
+                self.spawn_remaining_tasks(context, inline_run);
+            }
+        }
+    }
+
+    /// Spawns tasks for the systems that `inline_run` took, but that its thread shouldn't run.
+    ///
+    /// # Safety
+    /// - The systems must not be running or exclusive.
+    /// - `world_cell` must have permission to access the world data used by them.
+    unsafe fn spawn_remaining_tasks(&mut self, context: &Context, inline_run: &mut InlineRun) {
+        if let Some(system_index) = inline_run.settle_expensive(self.num_running_systems == 1) {
+            // SAFETY: Ensured by the caller.
+            unsafe {
+                self.spawn_system_task(context, system_index);
+            }
+        }
+
+        // If the scope's thread takes no more systems, something else could be waiting for it. It
+        // can continue after that, unless it has to run a system with non-`Send` access first,
+        // which could take long.
+        let mut continue_on_scope = inline_run.role() == ThreadRole::Scope
+            && !inline_run.has_next_system()
+            && !(self.local_thread_running
+                && context.environment.other_local_executor.is_none());
+        while let Some(batch) = inline_run.next_batch() {
+            #[cfg(test)]
+            context.environment.executor.count_spawned_task();
+            let context = *context;
+            let task = async move { context.run_inline(batch) };
+            if core::mem::take(&mut continue_on_scope) {
+                context.scope.spawn_on_scope(task);
+            } else {
+                context.scope.spawn(task);
+            }
+        }
     }
 
     fn can_run(&mut self, system_index: usize, conditions: &mut Conditions) -> bool {
@@ -636,31 +834,27 @@ impl ExecutorState {
     /// - `world` must have permission to access the world data
     ///   used by the specified system.
     unsafe fn spawn_system_task(&mut self, context: &Context, system_index: usize) {
-        let system = &context.environment.systems[system_index];
+        #[cfg(test)]
+        context.environment.executor.count_spawned_task();
         // Move the full context object into the new future.
         let context = *context;
 
         let system_meta = &self.system_task_metadata[system_index];
 
+        if system_meta.is_send && context.environment.inline_settings.is_some() {
+            let claimed = Vec::from([system_index]);
+            context
+                .scope
+                .spawn(async move { context.run_inline(claimed) });
+            return;
+        }
+
         let task = async move {
-            let res = handle_errors(
-                |system| {
-                    // SAFETY:
-                    // - The caller ensures that we have permission to
-                    // access the world data used by the system.
-                    // - `is_exclusive` returned false
-                    unsafe {
-                        __rust_begin_short_backtrace::run_unsafe(
-                            system,
-                            context.environment.world_cell,
-                        )
-                    }
-                },
-                // SAFETY: this system is not running, no other reference exists
-                unsafe { &mut (*system.get()).system },
-                context.error_handler,
-                "System panicked",
-            );
+            // SAFETY:
+            // - The caller ensures that the system is not running, and that we have permission to
+            //   access the world data used by the system.
+            // - `is_exclusive` returned false
+            let res = unsafe { context.run_system(system_index) };
             context.system_completed(system_index, res);
         };
 
@@ -688,12 +882,14 @@ impl ExecutorState {
                 // SAFETY: `can_run` returned true for this system, which means
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
+                let in_system = InSystem::set(true);
                 let res = apply_deferred(
                     &unapplied_systems,
                     context.environment.systems,
                     world,
                     context.error_handler,
                 );
+                drop(in_system);
                 context.system_completed(system_index, res);
             };
 
@@ -703,6 +899,7 @@ impl ExecutorState {
                 // SAFETY: `can_run` returned true for this system, which means
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
+                let in_system = InSystem::set(true);
                 let res = handle_errors(
                     |system| __rust_begin_short_backtrace::run(system, world),
                     // SAFETY: this system is not running, no other reference exists
@@ -710,6 +907,7 @@ impl ExecutorState {
                     context.error_handler,
                     "Exclusive system panicked",
                 );
+                drop(in_system);
                 context.system_completed(system_index, res);
             };
 
@@ -906,16 +1104,26 @@ mod tests {
         panic::AssertUnwindSafe,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     };
-    use bevy_platform::sync::Arc;
-    use std::panic::catch_unwind;
+    use alloc::vec::Vec;
+    use bevy_platform::{sync::Arc, time::Instant};
+    use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use core::time::Duration;
+    use std::{
+        panic::catch_unwind,
+        sync::Mutex,
+        thread::{self, ThreadId},
+    };
 
     use crate::{
         change_detection::Tick,
         error::{BevyError, ErrorContext, FallbackErrorHandler},
-        prelude::Resource,
-        schedule::{IntoScheduleConfigs, MultiThreadedExecutor, Schedule},
+        prelude::{Component, Entity, Query, Res, ResMut, Resource, With},
+        schedule::{
+            executor::inline_systems::InlineSettings, IntoScheduleConfigs, MultiThreadedExecutor,
+            Schedule,
+        },
         system::{
-            Commands, NonSendMut, SystemAccess, SystemMeta, SystemParam, SystemParamAccessConflict,
+            Commands, Local, NonSendMut, SystemAccess, SystemMeta, SystemParam, SystemParamAccessConflict,
             SystemParamValidationError,
         },
         world::{unsafe_world_cell::UnsafeWorldCell, World},
@@ -1036,6 +1244,290 @@ mod tests {
         assert_eq!(runs.load(Relaxed), 1);
         schedule.run(&mut world);
         assert_eq!(runs.load(Relaxed), 2);
+    }
+
+    /// Larger groups than by default, so that a few cheap systems don't need another thread.
+    const INLINE: Option<InlineSettings> = Some(InlineSettings {
+        limit_ns: 25_000,
+        batch_ns: 25_000,
+        budget_ns: 50_000,
+    });
+
+    /// A schedule with these settings, and the number of tasks it spawned.
+    fn inline_schedule(settings: Option<InlineSettings>) -> (Schedule, Arc<AtomicUsize>) {
+        let mut executor = MultiThreadedExecutor::new();
+        executor.inline_settings = Some(settings);
+        let spawned_tasks = executor.spawned_tasks.clone();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(executor);
+        (schedule, spawned_tasks)
+    }
+
+    /// Runs the schedule until a run spawns no tasks. A busy machine can make cheap systems look
+    /// expensive, so this can take a while.
+    fn run_until_inline(schedule: &mut Schedule, world: &mut World, spawned: &AtomicUsize) {
+        for _ in 0..20_000 {
+            spawned.store(0, Relaxed);
+            schedule.run(world);
+            if spawned.load(Relaxed) == 0 {
+                return;
+            }
+        }
+        panic!("the schedule still spawns tasks for cheap systems");
+    }
+
+    #[test]
+    fn cheap_systems_stay_on_one_thread() {
+        for chained in [true, false] {
+            let (mut schedule, spawned) = inline_schedule(INLINE);
+            let threads = Arc::new(Mutex::new(Vec::new()));
+            let system = || {
+                let threads = threads.clone();
+                move || threads.lock().unwrap().push(thread::current().id())
+            };
+            let systems = (system(), system(), system(), system(), system());
+            if chained {
+                schedule.add_systems(systems.chain());
+            } else {
+                schedule.add_systems(systems);
+            }
+
+            let mut world = World::new();
+            run_until_inline(&mut schedule, &mut world, &spawned);
+            let threads = threads.lock().unwrap();
+            assert_eq!(threads[threads.len() - 5..], [thread::current().id(); 5]);
+        }
+    }
+
+    #[test]
+    fn every_system_is_a_task_if_disabled() {
+        let (mut schedule, spawned) = inline_schedule(None);
+        schedule.add_systems((|| {}, || {}, || {}).chain());
+        let mut world = World::new();
+        for runs in 1..100 {
+            schedule.run(&mut world);
+            assert_eq!(spawned.load(Relaxed), runs * 3);
+        }
+    }
+
+    #[test]
+    fn expensive_systems_do_not_wait() {
+        /// Waits until `count` systems are here, or a second passed.
+        fn meet(arrived: &AtomicUsize, count: usize) -> bool {
+            arrived.fetch_add(1, Relaxed);
+            let start = Instant::now();
+            while arrived.load(Relaxed) < count {
+                if start.elapsed() > Duration::from_secs(1) {
+                    return false;
+                }
+                thread::yield_now();
+            }
+            true
+        }
+
+        let threads = ComputeTaskPool::get_or_init(TaskPool::default).thread_num();
+        // Both expensive systems and the cheap one have to be here at the same time. With only one
+        // worker, the expensive systems can't be.
+        let expected = if threads >= 2 { 3 } else { 2 };
+        let expensive_systems = expected - 1;
+
+        let (mut schedule, spawned) = inline_schedule(INLINE);
+        let measuring = Arc::new(AtomicBool::new(true));
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let missed = Arc::new(AtomicUsize::new(0));
+        for system_index in 0..expected {
+            let is_expensive = system_index != 0;
+            let (measuring, arrived, missed) = (measuring.clone(), arrived.clone(), missed.clone());
+            schedule.add_systems(move || {
+                if !measuring.load(Relaxed) {
+                    if !meet(&arrived, expected) {
+                        missed.fetch_add(1, Relaxed);
+                    }
+                } else if is_expensive {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+
+        let mut world = World::new();
+        for _ in 0..20_000 {
+            spawned.store(0, Relaxed);
+            schedule.run(&mut world);
+            if spawned.load(Relaxed) == expensive_systems {
+                break;
+            }
+        }
+        assert_eq!(spawned.load(Relaxed), expensive_systems);
+
+        measuring.store(false, Relaxed);
+        schedule.run(&mut world);
+        assert_eq!(missed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn systems_that_turn_expensive_are_spawned_again() {
+        let (mut schedule, spawned) = inline_schedule(INLINE);
+        let slow = Arc::new(AtomicBool::new(false));
+        for _ in 0..2 {
+            let slow = slow.clone();
+            schedule.add_systems(move || {
+                if slow.load(Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        let mut world = World::new();
+        run_until_inline(&mut schedule, &mut world, &spawned);
+
+        slow.store(true, Relaxed);
+        schedule.run(&mut world);
+        for _ in 0..5 {
+            spawned.store(0, Relaxed);
+            schedule.run(&mut world);
+            assert_eq!(spawned.load(Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn panics_of_inline_systems_are_propagated() {
+        for settings in [INLINE, None] {
+            let (mut schedule, spawned) = inline_schedule(settings);
+            let panics = Arc::new(AtomicBool::new(false));
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (panics_in_system, runs_in_system) = (panics.clone(), runs.clone());
+            schedule.add_systems(
+                (
+                    move || {
+                        if panics_in_system.load(Relaxed) {
+                            panic!("expected");
+                        }
+                    },
+                    move || {
+                        runs_in_system.fetch_add(1, Relaxed);
+                    },
+                )
+                    .chain(),
+            );
+            let mut world = World::new();
+            if settings.is_some() {
+                run_until_inline(&mut schedule, &mut world, &spawned);
+            }
+
+            runs.store(0, Relaxed);
+            panics.store(true, Relaxed);
+            for run in 1..3 {
+                let result = catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world)));
+                assert_eq!(result.unwrap_err().downcast_ref(), Some(&"expected"));
+                // The other system still runs.
+                assert_eq!(runs.load(Relaxed), run);
+            }
+            panics.store(false, Relaxed);
+            schedule.run(&mut world);
+            assert_eq!(runs.load(Relaxed), 3);
+        }
+    }
+
+    /// Runs schedules with all kinds of systems, whose costs change all the time, and checks that
+    /// none runs too early or together with another one that it conflicts with.
+    #[test]
+    fn mixed_schedules_keep_order_and_access() {
+        #[derive(Resource, Default)]
+        struct Shared<const N: usize>(usize);
+        #[derive(Component)]
+        struct Spawned;
+
+        fn spin(micros: usize) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(micros as u64) {
+                core::hint::spin_loop();
+            }
+        }
+        /// A new cost of up to 60 us for each run, which is mostly small.
+        fn work(random: &mut usize) {
+            *random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let value = (*random >> 16) % 100;
+            spin(if value < 90 { value / 15 } else { value - 40 });
+        }
+        fn write<const N: usize>(mut shared: ResMut<Shared<N>>, mut random: Local<usize>) {
+            let before = shared.0;
+            work(&mut random);
+            // Nothing else has written this in the meantime.
+            assert_eq!(shared.0, before);
+            shared.0 += 1;
+        }
+        fn read<const N: usize>(shared: Res<Shared<N>>, mut random: Local<usize>) {
+            let before = shared.0;
+            work(&mut random);
+            assert_eq!(shared.0, before);
+        }
+        fn spawn(mut commands: Commands, mut random: Local<usize>) {
+            work(&mut random);
+            commands.spawn(Spawned);
+        }
+        fn count_spawned(query: Query<(), With<Spawned>>) {
+            assert_eq!(query.iter().count(), 1);
+        }
+        fn use_task_pool(mut random: Local<usize>) {
+            let sum: usize = ComputeTaskPool::get()
+                .scope(|scope| {
+                    for i in 0..8 {
+                        scope.spawn(async move { i });
+                    }
+                })
+                .into_iter()
+                .sum();
+            assert_eq!(sum, 28);
+            work(&mut random);
+        }
+        fn despawn(world: &mut World) {
+            let entities: Vec<_> = world
+                .query_filtered::<Entity, With<Spawned>>()
+                .iter(world)
+                .collect();
+            for entity in entities {
+                world.despawn(entity);
+            }
+        }
+        fn add_systems(schedule: &mut Schedule, main_thread: ThreadId) {
+            schedule.add_systems((
+                (write::<0>, write::<1>, read::<0>, write::<2>).chain(),
+                (read::<0>, read::<1>, read::<2>, write::<0>, write::<1>),
+                (use_task_pool, read::<1>, use_task_pool).chain(),
+                (spawn, count_spawned, despawn, read::<2>).chain(),
+                (
+                    read::<0>,
+                    move |_: NonSendMut<usize>| assert_eq!(thread::current().id(), main_thread),
+                    write::<2>.run_if(|shared: Res<Shared<0>>| shared.0.is_multiple_of(3)),
+                    read::<1>.run_if(|| false),
+                    write::<0>,
+                )
+                    .chain(),
+            ));
+        }
+
+        for settings in [INLINE, Some(InlineSettings::load()), None] {
+            let mut world = World::new();
+            world.init_resource::<Shared<0>>();
+            world.init_resource::<Shared<1>>();
+            world.init_resource::<Shared<2>>();
+            world.insert_non_send(0_usize);
+            let main_thread = thread::current().id();
+
+            let (mut nested, _) = inline_schedule(settings);
+            add_systems(&mut nested, main_thread);
+            let (mut schedule, _) = inline_schedule(settings);
+            add_systems(&mut schedule, main_thread);
+            schedule.add_systems(move |world: &mut World| {
+                nested.run(world);
+            });
+
+            for _ in 0..500 {
+                schedule.run(&mut world);
+            }
+            // Three systems without conditions write this in both schedules.
+            assert_eq!(world.resource::<Shared<0>>().0, 3 * 2 * 500);
+            assert_eq!(world.resource::<Shared<1>>().0, 2 * 2 * 500);
+        }
     }
 
     #[test]
