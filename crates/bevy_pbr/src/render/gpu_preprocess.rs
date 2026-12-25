@@ -61,6 +61,7 @@ use bevy_render::{
         SpecializedComputePipelines, TextureSampleType, TextureViewId, UninitBufferVec,
     },
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    reuse::{PREPROCESS_BIND_GROUPS, REUSE_PREPROCESS_BIND_GROUPS},
     settings::WgpuFeatures,
     view::{
         ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity, ViewUniform,
@@ -502,7 +503,11 @@ impl<const N: usize> Default for SceneUnpackingBindGroupCache<N> {
 }
 
 impl<const N: usize> SceneUnpackingBindGroupCache<N> {
-    fn begin_frame(&mut self) {
+    /// Unless `reuse` is true, this drops all bind groups, so that the frame creates all of them.
+    fn begin_frame(&mut self, reuse: bool) {
+        if !reuse {
+            self.entries.clear();
+        }
         for (_, age) in self.entries.values_mut() {
             *age = age.saturating_add(1);
         }
@@ -513,7 +518,12 @@ impl<const N: usize> SceneUnpackingBindGroupCache<N> {
         buffers: [BufferId; N],
         create: impl FnOnce() -> BindGroup,
     ) -> BindGroup {
-        let (bind_group, age) = self.entries.entry(buffers).or_insert_with(|| (create(), 0));
+        let mut created = false;
+        let (bind_group, age) = self.entries.entry(buffers).or_insert_with(|| {
+            created = true;
+            (create(), 0)
+        });
+        PREPROCESS_BIND_GROUPS.add(created.into(), (!created).into());
         *age = 0;
         bind_group.clone()
     }
@@ -529,33 +539,10 @@ impl<const N: usize> SceneUnpackingBindGroupCache<N> {
 #[cfg(test)]
 mod scene_unpacking_cache_tests {
     use super::*;
-    use bevy_platform::future::block_on;
-
-    fn device() -> RenderDevice {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::NOOP,
-            flags: default(),
-            memory_budget_thresholds: default(),
-            display: None,
-            backend_options: wgpu::BackendOptions {
-                noop: wgpu::NoopBackendOptions {
-                    enable: true,
-                    ..default()
-                },
-                ..default()
-            },
-        });
-        let adapter = block_on(instance.request_adapter(&default())).unwrap();
-        let (device, _) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..default()
-        }))
-        .unwrap();
-        RenderDevice::from(device)
-    }
+    use crate::test_utils::create_dummy_device;
 
     fn exercise_cache<const N: usize>() {
-        let device = device();
+        let (device, _queue) = create_dummy_device();
         let layout = device.create_bind_group_layout("cache test", &[]);
         let create = || device.create_bind_group("cache test", &layout, &[]);
         let mut cache = SceneUnpackingBindGroupCache::<N>::default();
@@ -565,7 +552,7 @@ mod scene_unpacking_cache_tests {
         let b = cache.get_or_create(second, create);
 
         // Reordering jobs must preserve their bind groups, independent of metadata offsets.
-        cache.begin_frame();
+        cache.begin_frame(true);
         assert_eq!(
             cache.get_or_create(second, || panic!("recreated unchanged group")),
             b
@@ -578,7 +565,7 @@ mod scene_unpacking_cache_tests {
         assert_eq!(cache.entries.len(), 2);
 
         for key in [first, second, first, second] {
-            cache.begin_frame();
+            cache.begin_frame(true);
             cache.get_or_create(key, || panic!("recreated alternating group"));
             cache.finish_frame();
             assert_eq!(cache.entries.len(), 2);
@@ -592,22 +579,28 @@ mod scene_unpacking_cache_tests {
         }
 
         // Allow one frame of inactivity for alternating phase buffers.
-        cache.begin_frame();
+        cache.begin_frame(true);
         assert_eq!(
             cache.get_or_create(second, || panic!("recreated retained group")),
             b
         );
         cache.finish_frame();
-        cache.begin_frame();
+        cache.begin_frame(true);
         cache.get_or_create(second, || panic!("recreated alternating group"));
         cache.finish_frame();
         assert_eq!(cache.entries.len(), 1);
         assert!(!cache.entries.contains_key(&first));
-        cache.begin_frame();
+        cache.begin_frame(true);
         cache.finish_frame();
-        cache.begin_frame();
+        cache.begin_frame(true);
         cache.finish_frame();
         assert!(cache.entries.is_empty());
+
+        // Without reuse, every frame creates its bind groups.
+        let a = cache.get_or_create(first, create);
+        cache.finish_frame();
+        cache.begin_frame(false);
+        assert_ne!(cache.get_or_create(first, create), a);
     }
 
     #[test]
@@ -622,7 +615,7 @@ mod scene_unpacking_cache_tests {
 
     #[test]
     fn preprocess_cache_tracks_layout_resources_and_buffer_ranges() {
-        let device = device();
+        let (device, _queue) = create_dummy_device();
         let mut cache = PreprocessBindGroupCache::default();
         let layout_entries = BindGroupLayoutEntries::single(
             ShaderStages::COMPUTE,
@@ -690,23 +683,32 @@ mod scene_unpacking_cache_tests {
             (&buffer, &first),
             (&other_buffer, &second),
         ] {
-            cache.begin_frame();
+            cache.begin_frame(true);
             let group = get(&mut cache, &layout, buffer, 0, NonZeroU64::new(16));
             assert_eq!(&group, expected);
             cache.finish_frame();
         }
         assert_eq!(cache.entries.len(), 2);
-        cache.begin_frame();
+        cache.begin_frame(true);
         cache.finish_frame();
         assert_eq!(cache.entries.len(), 1);
-        cache.begin_frame();
+        cache.begin_frame(true);
         cache.finish_frame();
         assert!(cache.entries.is_empty());
+
+        // Without reuse, every frame creates its bind groups.
+        let first = get(&mut cache, &layout, &buffer, 0, NonZeroU64::new(16));
+        cache.finish_frame();
+        cache.begin_frame(false);
+        assert_ne!(
+            first,
+            get(&mut cache, &layout, &buffer, 0, NonZeroU64::new(16))
+        );
     }
 
     #[test]
     fn preprocess_cache_tracks_texture_view_identity() {
-        let device = device();
+        let (device, _queue) = create_dummy_device();
         let mut cache = PreprocessBindGroupCache::default();
         let layout = device.create_bind_group_layout(
             "texture cache test",
@@ -2531,7 +2533,11 @@ pub struct PreprocessBindGroupCache {
 }
 
 impl PreprocessBindGroupCache {
-    fn begin_frame(&mut self) {
+    /// Unless `reuse` is true, this drops all bind groups, so that the frame creates all of them.
+    fn begin_frame(&mut self, reuse: bool) {
+        if !reuse {
+            self.entries.clear();
+        }
         for (_, age) in self.entries.values_mut() {
             *age = age.saturating_add(1);
         }
@@ -2577,10 +2583,12 @@ impl PreprocessBindGroupCache {
             layout: layout.id(),
             entries: entries_key,
         };
-        let (group, age) = self
-            .entries
-            .entry(key)
-            .or_insert_with(|| (device.create_bind_group(label, layout, entries), 0));
+        let mut created = false;
+        let (group, age) = self.entries.entry(key).or_insert_with(|| {
+            created = true;
+            (device.create_bind_group(label, layout, entries), 0)
+        });
+        PREPROCESS_BIND_GROUPS.add(created.into(), (!created).into());
         *age = 0;
         group.clone()
     }
@@ -2610,18 +2618,19 @@ pub fn prepare_preprocess_bind_groups(
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
     mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
 ) {
-    cache.begin_frame();
+    let reuse = REUSE_PREPROCESS_BIND_GROUPS.is_on();
+    cache.begin_frame(reuse);
     for groups in bin_unpacking_bind_groups.values_mut() {
         groups.indexed.clear();
         groups.non_indexed.clear();
-        groups.indexed_cache.begin_frame();
-        groups.non_indexed_cache.begin_frame();
+        groups.indexed_cache.begin_frame(reuse);
+        groups.non_indexed_cache.begin_frame(reuse);
     }
     for groups in uniform_allocation_bind_groups.values_mut() {
         groups.indexed.clear();
         groups.non_indexed.clear();
-        groups.indexed_cache.begin_frame();
-        groups.non_indexed_cache.begin_frame();
+        groups.indexed_cache.begin_frame(reuse);
+        groups.non_indexed_cache.begin_frame(reuse);
     }
 
     // Grab the `BatchedInstanceBuffers`.

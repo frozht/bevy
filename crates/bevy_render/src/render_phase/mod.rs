@@ -33,7 +33,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::entity::EntityHash;
 use bevy_platform::collections::{hash_map::Entry, HashMap};
 use bevy_utils::default;
-use bytemuck::{Pod, Zeroable};
+use bytemuck::{NoUninit, Pod, Zeroable};
 pub use draw::*;
 pub use draw_state::*;
 use encase::ShaderType;
@@ -48,7 +48,7 @@ use crate::batching::gpu_preprocessing::{
     PhaseIndirectParametersBuffers,
 };
 use crate::render_resource::{RawBufferVec, UninitBufferVec};
-use crate::renderer::RenderDevice;
+use crate::renderer::{RenderDevice, RenderQueue};
 use crate::sync_world::{MainEntity, MainEntityHashMap};
 use crate::view::{ExtractedView, RetainedViewEntity};
 use crate::RenderDebugFlags;
@@ -264,6 +264,67 @@ impl RenderMultidrawableBatchSetGpuBuffers {
             bin_index_to_bin_metadata_index_buffer,
             fan_buffer,
         }
+    }
+
+    /// The number of buffers that [`Self::write_buffers`] uploads if all of them changed.
+    pub(crate) const UPLOADED_BUFFER_COUNT: usize = 3;
+
+    /// Creates the GPU buffers if necessary and uploads their contents.
+    ///
+    /// If `skip_unchanged` is true, then only the buffers that changed since they were last
+    /// uploaded are uploaded. Nothing on the GPU writes to any of these buffers except for the fan
+    /// buffer, which is never uploaded.
+    ///
+    /// Returns the number of buffers that were uploaded.
+    pub(crate) fn write_buffers(
+        &mut self,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+        skip_unchanged: bool,
+    ) -> usize {
+        fn write<T: NoUninit>(
+            buffer: &mut RawBufferVec<T>,
+            render_device: &RenderDevice,
+            render_queue: &RenderQueue,
+            skip_unchanged: bool,
+        ) -> bool {
+            if !skip_unchanged {
+                buffer.write_buffer(render_device, render_queue);
+                return true;
+            }
+            // Leave room to grow, as a new buffer also needs new bind groups. The shaders don't use
+            // the size of these buffers.
+            if buffer.len() > buffer.capacity() {
+                buffer.reserve(buffer.len().next_power_of_two(), render_device);
+            }
+            buffer.write_buffer_if_changed(render_device, render_queue)
+        }
+
+        self.fan_buffer.write_buffer(render_device);
+
+        [
+            write(
+                &mut self.render_binned_mesh_instance_buffer,
+                render_device,
+                render_queue,
+                skip_unchanged,
+            ),
+            write(
+                &mut self.bin_metadata_buffer,
+                render_device,
+                render_queue,
+                skip_unchanged,
+            ),
+            write(
+                &mut self.bin_index_to_bin_metadata_index_buffer,
+                render_device,
+                render_queue,
+                skip_unchanged,
+            ),
+        ]
+        .into_iter()
+        .filter(|written| *written)
+        .count()
     }
 
     /// Inserts an entity into the GPU buffers and returns its index.
@@ -2360,6 +2421,89 @@ mod tests {
     use proptest_derive::Arbitrary;
 
     use crate::render_phase::{GpuRenderBinnedMeshInstance, RenderBinnedMeshInstanceIndex};
+
+    /// Checks which buffers of a batch set are uploaded in a frame without changes, with a changed
+    /// instance and with a new bin.
+    #[test]
+    fn batch_set_uploads_only_what_changed() {
+        use super::{
+            InputUniformIndex, RenderBinIndex, RenderMultidrawableBatchSetGpuBuffers,
+            RenderMultidrawableBin,
+        };
+        use crate::{
+            batching::gpu_preprocessing::GpuBinMetadata, sync_world::MainEntity,
+            test_utils::create_dummy_device,
+        };
+        use bevy_ecs::entity::{Entity, EntityIndex};
+
+        let (device, queue) = create_dummy_device();
+        let entity =
+            |index| MainEntity::from(Entity::from_index(EntityIndex::from_raw_u32(index).unwrap()));
+        let mut buffers = RenderMultidrawableBatchSetGpuBuffers::new();
+        let mut bin = RenderMultidrawableBin::new();
+        let add_bin = |buffers: &mut RenderMultidrawableBatchSetGpuBuffers, bin_index: u32| {
+            buffers.bin_metadata_buffer.push(GpuBinMetadata {
+                indirect_parameters_offset: bin_index,
+                instance_count: 0,
+                bin_index,
+            });
+            buffers
+                .bin_index_to_bin_metadata_index_buffer
+                .push(bin_index);
+        };
+        let ids = |buffers: &RenderMultidrawableBatchSetGpuBuffers| {
+            [
+                buffers.render_binned_mesh_instance_buffer.buffer(),
+                buffers.bin_metadata_buffer.buffer(),
+                buffers.bin_index_to_bin_metadata_index_buffer.buffer(),
+            ]
+            .map(|buffer| buffer.unwrap().id())
+        };
+
+        add_bin(&mut buffers, 0);
+        for index in 0..3 {
+            let _ = buffers.insert(
+                &mut bin,
+                entity(index),
+                InputUniformIndex(index),
+                RenderBinIndex(0),
+            );
+        }
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 3);
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 0);
+        let first_ids = ids(&buffers);
+
+        // An instance that changed is binned again: that touches the instances and their number in
+        // the bin, but not the list of bins.
+        let _ = buffers.remove(&mut bin, RenderBinIndex(0), entity(1));
+        let _ = buffers.insert(
+            &mut bin,
+            entity(1),
+            InputUniformIndex(7),
+            RenderBinIndex(0),
+        );
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 2);
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 0);
+
+        // One more instance fits, so the bind groups stay valid.
+        let _ = buffers.insert(
+            &mut bin,
+            entity(3),
+            InputUniformIndex(3),
+            RenderBinIndex(0),
+        );
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 2);
+        assert_eq!(ids(&buffers), first_ids);
+
+        // A new bin is in both lists of bins.
+        add_bin(&mut buffers, 1);
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 2);
+
+        // Without the switch, everything is uploaded every time.
+        assert_eq!(buffers.write_buffers(&device, &queue, false), 3);
+        assert_eq!(buffers.write_buffers(&device, &queue, false), 3);
+        assert_eq!(buffers.write_buffers(&device, &queue, true), 0);
+    }
 
     /// A `proptest`-based randomized test for `RenderMultidrawableBatchSet`.
     ///

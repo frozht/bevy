@@ -52,6 +52,8 @@ mod prepass;
 mod render;
 mod ssao;
 mod ssr;
+#[cfg(test)]
+mod test_utils;
 mod transmission;
 mod volumetric_fog;
 

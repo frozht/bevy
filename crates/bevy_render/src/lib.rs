@@ -72,6 +72,7 @@ pub mod render_asset;
 pub mod render_phase;
 pub mod render_resource;
 pub mod renderer;
+pub mod reuse;
 pub mod settings;
 pub mod slab_allocator;
 pub mod storage;
@@ -437,6 +438,9 @@ impl Plugin for RenderPlugin {
             #[cfg(all(not(target_family = "wasm"), feature = "multi_threaded"))]
             if std::env::var_os("BEVY_FINISH_COMMANDS_EARLY").is_none_or(|value| value != "0") {
                 render_app.init_resource::<renderer::CommandFinisher>();
+            }
+            if std::env::var_os("BEVY_MEASURE_REUSE").is_some() {
+                render_app.add_systems(Render, reuse::log_reuse.in_set(RenderSystems::Cleanup));
             }
             render_app.insert_resource(sender);
             render_app.insert_resource(asset_server);

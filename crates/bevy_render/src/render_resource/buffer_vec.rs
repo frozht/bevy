@@ -44,7 +44,10 @@ pub struct RawBufferVec<T: NoUninit> {
     item_size: usize,
     buffer_usage: BufferUsages,
     label: Option<String>,
+    /// Whether the label changed since the buffer was created.
     changed: bool,
+    /// Whether the GPU buffer may not hold `values` yet.
+    values_changed: bool,
 }
 
 impl<T: NoUninit> RawBufferVec<T> {
@@ -58,6 +61,7 @@ impl<T: NoUninit> RawBufferVec<T> {
             buffer_usage,
             label: None,
             changed: false,
+            values_changed: false,
         }
     }
 
@@ -97,11 +101,14 @@ impl<T: NoUninit> RawBufferVec<T> {
     pub fn push(&mut self, value: T) -> usize {
         let index = self.values.len();
         self.values.push(value);
+        self.values_changed = true;
         index
     }
 
     pub fn append(&mut self, other: &mut RawBufferVec<T>) {
         self.values.append(&mut other.values);
+        self.values_changed = true;
+        other.values_changed = true;
     }
 
     /// Returns the value at the given index.
@@ -114,6 +121,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     /// The index must be less than [`RawBufferVec::len`].
     pub fn set(&mut self, index: u32, value: T) {
         self.values[index as usize] = value;
+        self.values_changed = true;
     }
 
     /// Preallocates space for `count` elements in the internal CPU-side buffer.
@@ -164,6 +172,7 @@ impl<T: NoUninit> RawBufferVec<T> {
                 mapped_at_creation: false,
             }));
             self.changed = false;
+            self.values_changed = true;
         }
     }
 
@@ -181,7 +190,25 @@ impl<T: NoUninit> RawBufferVec<T> {
             let range = 0..self.item_size * self.values.len();
             let bytes: &[u8] = must_cast_slice(&self.values);
             queue.write_buffer(buffer, 0, &bytes[range]);
+            self.values_changed = false;
         }
+    }
+
+    /// Like [`write_buffer`](RawBufferVec::write_buffer), but does nothing if the values were
+    /// already written and didn't change since then.
+    ///
+    /// The values count as changed after any mutable access to them, even if they end up the same.
+    ///
+    /// Don't use this for buffers that are also written on the GPU or with
+    /// [`write_buffer_range`](RawBufferVec::write_buffer_range).
+    ///
+    /// Returns whether the values were written.
+    pub fn write_buffer_if_changed(&mut self, device: &RenderDevice, queue: &RenderQueue) -> bool {
+        if self.values.is_empty() || !(self.values_changed || self.changed) {
+            return false;
+        }
+        self.write_buffer(device, queue);
+        true
     }
 
     /// Queues writing of data from system RAM to VRAM using the [`RenderDevice`]
@@ -217,19 +244,23 @@ impl<T: NoUninit> RawBufferVec<T> {
     /// Reduces the length of the buffer.
     pub fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
+        self.values_changed = true;
     }
 
     /// Removes all elements from the buffer.
     pub fn clear(&mut self) {
         self.values.clear();
+        self.values_changed = true;
     }
 
     /// Removes and returns the last element in the buffer.
     pub fn pop(&mut self) -> Option<T> {
+        self.values_changed = true;
         self.values.pop()
     }
 
     pub fn swap_remove(&mut self, index: usize) -> T {
+        self.values_changed = true;
         self.values.swap_remove(index)
     }
 
@@ -238,6 +269,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     }
 
     pub fn values_mut(&mut self) -> &mut Vec<T> {
+        self.values_changed = true;
         &mut self.values
     }
 }
@@ -252,6 +284,7 @@ where
             self.values.push(T::default());
         }
         self.values[index as usize] = value;
+        self.values_changed = true;
     }
 }
 
@@ -259,6 +292,7 @@ impl<T: NoUninit> Extend<T> for RawBufferVec<T> {
     #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         self.values.extend(iter);
+        self.values_changed = true;
     }
 }
 
@@ -997,4 +1031,90 @@ pub(crate) fn make_buffer_label<'a, T>(label: &'a Option<String>) -> Option<&'a 
         return Some(core::any::type_name::<T>());
     }
     label.as_deref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::create_dummy_device;
+    use wgpu::{BufferDescriptor, CommandEncoderDescriptor, MapMode, PollType};
+
+    /// Copies what the GPU buffer holds for the values back to the CPU.
+    fn read_back(vec: &RawBufferVec<u32>, device: &RenderDevice, queue: &RenderQueue) -> Vec<u32> {
+        let size = size_of_val(vec.values().as_slice()) as BufferAddress;
+        let copy = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(vec.buffer().unwrap(), 0, &copy, 0, size);
+        queue.submit([encoder.finish()]);
+        let slice = copy.slice(..);
+        slice.map_async(MapMode::Read, |result| result.unwrap());
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec()
+    }
+
+    /// Every way to change a [`RawBufferVec`] has to be noticed, or the GPU keeps the old values.
+    #[test]
+    fn raw_buffer_vec_writes_exactly_when_values_changed() {
+        let (device, queue) = create_dummy_device();
+        let mut vec = RawBufferVec::<u32>::new(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+        assert!(!vec.write_buffer_if_changed(&device, &queue));
+
+        let changes: [(&str, fn(&mut RawBufferVec<u32>, &RenderDevice)); 13] = [
+            ("extend", |vec, _| vec.extend([1, 2, 3, 4, 5, 6])),
+            ("push", |vec, _| {
+                vec.push(7);
+            }),
+            ("append", |vec, _| {
+                let mut other = RawBufferVec::new(BufferUsages::STORAGE);
+                other.push(8);
+                vec.append(&mut other);
+            }),
+            ("set", |vec, _| vec.set(0, 9)),
+            ("grow_set", |vec, _| vec.grow_set(10, 10)),
+            ("grow_set in place", |vec, _| vec.grow_set(1, 11)),
+            ("values_mut", |vec, _| vec.values_mut()[2] = 12),
+            ("swap_remove", |vec, _| {
+                vec.swap_remove(0);
+            }),
+            ("pop and push", |vec, _| {
+                vec.pop();
+                vec.push(13);
+            }),
+            ("truncate and push", |vec, _| {
+                vec.truncate(3);
+                vec.push(14);
+            }),
+            ("clear and extend", |vec, _| {
+                vec.clear();
+                vec.extend([15, 16]);
+            }),
+            ("reserve", |vec, device| vec.reserve(1000, device)),
+            ("set_label", |vec, _| vec.set_label(Some("renamed"))),
+        ];
+        for (name, change) in changes {
+            change(&mut vec, &device);
+            assert!(vec.write_buffer_if_changed(&device, &queue), "{name}");
+            assert_eq!(&read_back(&vec, &device, &queue), vec.values(), "{name}");
+            assert!(!vec.write_buffer_if_changed(&device, &queue), "{name}");
+        }
+
+        // The other vector of `append` changed too.
+        let mut other = RawBufferVec::<u32>::new(BufferUsages::STORAGE);
+        vec.append(&mut other);
+        assert!(vec.write_buffer_if_changed(&device, &queue));
+        other.append(&mut vec);
+        vec.push(17);
+        assert!(vec.write_buffer_if_changed(&device, &queue));
+        assert_eq!(read_back(&vec, &device, &queue), [17]);
+
+        // `write_buffer` writes unchanged values too, and counts as a write.
+        vec.push(18);
+        vec.write_buffer(&device, &queue);
+        assert!(!vec.write_buffer_if_changed(&device, &queue));
+    }
 }

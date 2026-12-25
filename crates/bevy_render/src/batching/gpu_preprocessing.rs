@@ -37,8 +37,8 @@ use crate::{
         BinnedPhaseItem, BinnedRenderPhaseBatch, BinnedRenderPhaseBatchSet,
         BinnedRenderPhaseBatchSets, CachedRenderPipelinePhaseItem, PhaseItem,
         PhaseItemBatchSetKey as _, PhaseItemExtraIndex, RenderMultidrawableBatchSet,
-        SortedPhaseItem, SortedRenderPhase, UnbatchableBinnedEntityIndices, ViewBinnedRenderPhases,
-        ViewSortedRenderPhases,
+        RenderMultidrawableBatchSetGpuBuffers, SortedPhaseItem, SortedRenderPhase,
+        UnbatchableBinnedEntityIndices, ViewBinnedRenderPhases, ViewSortedRenderPhases,
     },
     render_resource::{
         AtomicPod, AtomicRawBufferVec, AtomicSparseBufferVec, Buffer, GpuArrayBufferable,
@@ -46,6 +46,7 @@ use crate::{
         SparseBufferUpdateJobs, SparseBufferUpdatePipelines, UninitBufferVec,
     },
     renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderQueue},
+    reuse::{BATCH_SET_UPLOADS, SKIP_UNCHANGED_UPLOADS},
     sync_world::{MainEntity, MainEntityHashMap},
     view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity},
     GpuResourceAppExt, Render, RenderApp, RenderDebugFlags, RenderSystems,
@@ -2850,6 +2851,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 
     let phase_type_id = TypeId::of::<BPI>();
 
+    let skip_unchanged_uploads = SKIP_UNCHANGED_UPLOADS.is_on();
+    let mut uploads = 0;
+    let mut written_batch_sets = 0;
+
     // Record all the `RetainedViewEntity` keys that we saw so that we can
     // delete buffers corresponding to views that went away.
     let mut all_seen_view_entities = HashSet::new();
@@ -2935,22 +2940,12 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 
             // Write the various buffers to the GPU.
 
-            batch_set
-                .gpu_buffers
-                .render_binned_mesh_instance_buffer
-                .write_buffer(&render_device, &render_queue);
-            batch_set
-                .gpu_buffers
-                .bin_metadata_buffer
-                .write_buffer(&render_device, &render_queue);
-            batch_set
-                .gpu_buffers
-                .fan_buffer
-                .write_buffer(&render_device);
-            batch_set
-                .gpu_buffers
-                .bin_index_to_bin_metadata_index_buffer
-                .write_buffer(&render_device, &render_queue);
+            uploads += batch_set.gpu_buffers.write_buffers(
+                &render_device,
+                &render_queue,
+                skip_unchanged_uploads,
+            );
+            written_batch_sets += 1;
 
             let (
                 Some(render_bin_entry_buffer),
@@ -3043,6 +3038,11 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             }
         }
     }
+
+    BATCH_SET_UPLOADS.add(
+        uploads,
+        written_batch_sets * RenderMultidrawableBatchSetGpuBuffers::UPLOADED_BUFFER_COUNT - uploads,
+    );
 
     // Delete buffers corresponding to dead views.
     bin_unpacking_buffers
