@@ -39,6 +39,11 @@ impl<'a> ThreadExecutor<'a> {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Returns `true`, as all tasks run on the current thread.
+    pub fn is_current_thread(&self) -> bool {
+        true
+    }
 }
 
 impl TaskPoolBuilder {
@@ -177,6 +182,21 @@ impl TaskPool {
             .into_iter()
             .map(|result| result.unwrap())
             .collect()
+    }
+
+    /// The same as [`TaskPool::scope_with_executor`], as there are no other threads that could wake
+    /// this one.
+    pub fn scope_with_executor_single_wake<'env, F, T>(
+        &self,
+        tick_task_pool_executor: bool,
+        thread_executor: Option<&ThreadExecutor>,
+        f: F,
+    ) -> Vec<T>
+    where
+        F: for<'scope> FnOnce(&'scope mut Scope<'scope, 'env, T>),
+        T: Send + 'static,
+    {
+        self.scope_with_executor(tick_task_pool_executor, thread_executor, f)
     }
 
     /// Runs `work`. There are no other threads that could run `helper`.

@@ -9,7 +9,11 @@ use alloc::string::ToString as _;
 use tracing::info_span;
 
 #[cfg(feature = "std")]
-use crate::{error::BevyError, system::BoxedSystem};
+use crate::{
+    error::BevyError,
+    schedule::ApplyDeferred,
+    system::{BoxedSystem, System},
+};
 use crate::{
     error::{ErrorContext, ErrorHandler},
     schedule::{
@@ -23,6 +27,8 @@ use crate::{
 use crate::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
+#[cfg(feature = "std")]
+use super::slow_systems::SlowSystemLog;
 
 /// Runs the schedule using a single thread.
 ///
@@ -70,6 +76,9 @@ impl SystemExecutor for SingleThreadedExecutor {
             .get_resource_ref::<HotPatchChanges>()
             .map(|r| r.last_changed())
             .unwrap_or_default();
+
+        #[cfg(feature = "std")]
+        let slow_system_log = SlowSystemLog::new(schedule);
 
         for system_index in 0..schedule.systems.len() {
             let system = &mut schedule.systems[system_index].system;
@@ -150,7 +159,14 @@ impl SystemExecutor for SingleThreadedExecutor {
 
             #[cfg(feature = "std")]
             {
-                handle_unwind(f, system, error_handler, "System panicked");
+                handle_unwind(
+                    f,
+                    system,
+                    error_handler,
+                    "System panicked",
+                    slow_system_log,
+                    "system",
+                );
             }
 
             #[cfg(not(feature = "std"))]
@@ -196,23 +212,35 @@ impl SingleThreadedExecutor {
         #[cfg(feature = "trace")]
         let _span = info_span!("apply_deferred").entered();
 
+        #[cfg(feature = "std")]
+        {
+            let slow_system_log = SlowSystemLog::new(schedule);
+            let apply = |world: &mut World| {
+                for system_index in self.unapplied_systems.ones() {
+                    handle_unwind(
+                        |system| system.apply_deferred(world),
+                        &mut schedule.systems[system_index].system,
+                        error_handler,
+                        "Encountered a panic while applying system buffers",
+                        slow_system_log,
+                        "commands of a system",
+                    );
+                }
+            };
+            SlowSystemLog::time(
+                slow_system_log,
+                "sync point",
+                world,
+                |_| ApplyDeferred.name(),
+                apply,
+            );
+        }
+
+        #[cfg(not(feature = "std"))]
         for system_index in self.unapplied_systems.ones() {
             let system = &mut schedule.systems[system_index].system;
-            #[cfg(not(feature = "std"))]
-            {
-                system.apply_deferred(world);
-                let _ = error_handler;
-            }
-
-            #[cfg(feature = "std")]
-            {
-                handle_unwind(
-                    |system| system.apply_deferred(world),
-                    system,
-                    error_handler,
-                    "Encountered a panic while applying system buffers",
-                );
-            }
+            system.apply_deferred(world);
+            let _ = error_handler;
         }
 
         self.unapplied_systems.clear();
@@ -281,8 +309,12 @@ fn handle_unwind(
     system: &mut BoxedSystem,
     error_handler: ErrorHandler,
     error_message: &str,
+    slow_system_log: Option<SlowSystemLog>,
+    what: &str,
 ) {
-    let potential_unwind = std::panic::catch_unwind(AssertUnwindSafe(|| f(system)));
+    let potential_unwind = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        SlowSystemLog::time(slow_system_log, what, system, |system| system.name(), f);
+    }));
     if let Err(payload) = potential_unwind {
         __rust_begin_short_backtrace::error_handler(
             error_handler,

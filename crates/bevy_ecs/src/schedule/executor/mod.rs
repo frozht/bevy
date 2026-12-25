@@ -1,6 +1,10 @@
 #[cfg(feature = "std")]
+mod inline_systems;
+#[cfg(feature = "std")]
 mod multi_threaded;
 mod single_threaded;
+#[cfg(feature = "std")]
+mod slow_systems;
 
 use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_utils::prelude::DebugName;
@@ -9,7 +13,13 @@ use core::any::TypeId;
 pub use self::single_threaded::SingleThreadedExecutor;
 
 #[cfg(feature = "std")]
-pub use self::multi_threaded::{MainThreadExecutor, MultiThreadedExecutor};
+pub use self::{
+    inline_systems::{
+        inline_systems_enabled, set_inline_systems_enabled, INLINE_SYSTEMS_BATCH_NS,
+        INLINE_SYSTEMS_BUDGET_NS, INLINE_SYSTEMS_LIMIT_NS,
+    },
+    multi_threaded::{MainThreadExecutor, MultiThreadedExecutor},
+};
 
 pub use fixedbitset::FixedBitSet;
 
@@ -18,7 +28,7 @@ use crate::{
     error::{BevyError, ErrorContext, Result},
     prelude::{IntoSystemSet, SystemSet},
     schedule::{
-        ConditionWithAccess, InternedSystemSet, SystemKey, SystemSetKey, SystemTypeSet,
+        ConditionWithAccess, InternedScheduleLabel, InternedSystemSet, SystemKey, SystemSetKey, SystemTypeSet,
         SystemWithAccess,
     },
     system::{RunSystemError, System, SystemAccess, SystemIn, SystemStateFlags},
@@ -71,6 +81,12 @@ pub fn default_executor() -> Box<dyn SystemExecutor> {
 /// [`FixedBitSet`] is used as a smaller, more efficient substitute of `HashSet<usize>`.
 #[derive(Default)]
 pub struct SystemSchedule {
+    /// The label of the [`Schedule`](super::Schedule), once it ran.
+    #[cfg_attr(
+        not(feature = "std"),
+        expect(dead_code, reason = "currently only used with the std feature")
+    )]
+    pub(super) label: Option<InternedScheduleLabel>,
     /// List of system node ids.
     pub(super) system_ids: Vec<SystemKey>,
     /// Indexed by system node id.
@@ -109,6 +125,7 @@ impl SystemSchedule {
     /// Creates an empty [`SystemSchedule`].
     pub const fn new() -> Self {
         Self {
+            label: None,
             systems: Vec::new(),
             system_conditions: Vec::new(),
             set_conditions: Vec::new(),

@@ -159,6 +159,11 @@ path = "examples/resources.rs"
 name = "change_detection"
 path = "examples/change_detection.rs"
 
+[[example]]
+name = "frame_schedule"
+path = "examples/frame_schedule.rs"
+doc-scrape-examples = false
+
 [lints]
 workspace = true
 

@@ -74,13 +74,18 @@ impl<'task> ThreadExecutor<'task> {
     /// It only returns the ticker if it's on the thread the executor was created on
     /// and returns `None` otherwise.
     pub fn ticker<'ticker>(&'ticker self) -> Option<ThreadExecutorTicker<'task, 'ticker>> {
-        if thread::current().id() == self.thread_id {
+        if self.is_current_thread() {
             return Some(ThreadExecutorTicker {
                 executor: self,
                 _marker: PhantomData,
             });
         }
         None
+    }
+
+    /// Returns `true` on the thread that can tick this executor.
+    pub fn is_current_thread(&self) -> bool {
+        thread::current().id() == self.thread_id
     }
 
     /// Returns true if `self` and `other`'s executor is same
