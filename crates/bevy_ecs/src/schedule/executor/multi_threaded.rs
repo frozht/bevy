@@ -1312,6 +1312,8 @@ mod tests {
     }
 
     /// The error handler panics while the state is locked if a run condition panics.
+    // Without threads the run after the panic never ends: its scope keeps polling.
+    #[cfg(feature = "multi_threaded")]
     #[test]
     fn schedule_runs_again_after_a_panic_in_a_run_condition() {
         for settings in [INLINE, None] {
@@ -1428,6 +1430,8 @@ mod tests {
         }
     }
 
+    // Needs a second thread.
+    #[cfg(feature = "multi_threaded")]
     #[test]
     fn expensive_systems_do_not_wait() {
         /// Waits until `count` systems are here, or a second passed.
