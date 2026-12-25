@@ -63,6 +63,7 @@ use bevy_render::{
     render_phase::*,
     render_resource::*,
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    reuse::SKIP_EMPTY_LATE_SHADOWS,
     texture::*,
     view::ExtractedView,
     Extract,
@@ -2961,6 +2962,19 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 ) {
     let view_lights = view.into_inner();
 
+    // A shadow view without occlusion culling was drawn completely in the early pass. Bail out
+    // before the time span below, as that needs a command encoder.
+    let skip_without_occlusion_culling = IS_LATE && SKIP_EMPTY_LATE_SHADOWS.is_on();
+    if skip_without_occlusion_culling
+        && !view_lights.lights.iter().any(|view_light_entity| {
+            view_light_query
+                .get(*view_light_entity)
+                .is_ok_and(|(_, _, occlusion_culling, ..)| occlusion_culling)
+        })
+    {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
@@ -2977,6 +2991,10 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         else {
             continue;
         };
+
+        if skip_without_occlusion_culling && !occlusion_culling {
+            continue;
+        }
 
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
@@ -3193,5 +3211,91 @@ mod tests {
     #[test]
     fn hiding_spot_light_despawns_shadow_views() {
         hiding_light_despawns_shadow_views(SpotLight::default());
+    }
+
+    /// The late pass only has something to draw for shadow views with occlusion culling.
+    #[test]
+    fn late_shadow_pass_records_nothing_without_occlusion_culling() {
+        use crate::test_utils::create_dummy_device;
+        use bevy_render::{
+            renderer::{CurrentView, PendingCommandBuffers},
+            view::ColorGrading,
+        };
+        use bevy_tasks::{ComputeTaskPool, TaskPool};
+
+        fn recorded_command_buffers<const IS_LATE: bool>(world: &mut World) -> usize {
+            world
+                .run_system_once(per_view_shadow_pass::<IS_LATE>)
+                .unwrap();
+            world.resource_mut::<PendingCommandBuffers>().finish().count()
+        }
+
+        ComputeTaskPool::get_or_init(TaskPool::new);
+        let (device, _queue) = create_dummy_device();
+        let depth_view = device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&default());
+
+        let mut world = World::new();
+        world.insert_resource(PipelineCache::new(device.clone(), false));
+        world.insert_resource(device);
+        world.init_resource::<PendingCommandBuffers>();
+        world.init_resource::<ViewBinnedRenderPhases<Shadow>>();
+        let light = world
+            .spawn((
+                ShadowView {
+                    depth_attachment: DepthStencilViewAttachment::new(
+                        DepthStencilViews::DepthOnly { depth_view },
+                        Some(0.0),
+                        None,
+                    ),
+                    pass_name: "test".into(),
+                },
+                ExtractedView {
+                    retained_view_entity: RetainedViewEntity::new(
+                        MainEntity::from(Entity::PLACEHOLDER),
+                        None,
+                        0,
+                    ),
+                    clip_from_view: Mat4::IDENTITY,
+                    world_from_view: GlobalTransform::IDENTITY,
+                    clip_from_world: None,
+                    target_format: TextureFormat::Depth32Float,
+                    viewport: UVec4::ONE,
+                    color_grading: ColorGrading::default(),
+                    invert_culling: false,
+                },
+            ))
+            .id();
+        let camera = world
+            .spawn(ViewLightEntities {
+                lights: vec![light],
+            })
+            .id();
+        world.insert_resource(CurrentView(camera));
+
+        assert_eq!(recorded_command_buffers::<EARLY_SHADOW_PASS>(&mut world), 1);
+        assert_eq!(recorded_command_buffers::<LATE_SHADOW_PASS>(&mut world), 0);
+
+        // This is the only test that uses the switch.
+        SKIP_EMPTY_LATE_SHADOWS.set(false);
+        assert_eq!(recorded_command_buffers::<LATE_SHADOW_PASS>(&mut world), 1);
+        SKIP_EMPTY_LATE_SHADOWS.set(true);
+
+        world.entity_mut(light).insert(OcclusionCulling);
+        assert_eq!(recorded_command_buffers::<LATE_SHADOW_PASS>(&mut world), 1);
     }
 }
