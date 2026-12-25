@@ -607,6 +607,7 @@ impl Schedule {
         });
 
         let error_handler = world.fallback_error_handler();
+        self.executable.label = Some(self.label);
 
         #[cfg(not(feature = "bevy_debug_stepping"))]
         self.executor
@@ -1661,6 +1662,7 @@ impl ScheduleGraph {
         }
 
         SystemSchedule {
+            label: None,
             systems: Vec::with_capacity(sys_count),
             system_conditions: Vec::with_capacity(sys_count),
             set_conditions: Vec::with_capacity(set_with_conditions_count),

@@ -17,9 +17,10 @@ use crate::{
     error::{BevyError, ErrorContext, ErrorHandler, Result},
     prelude::Resource,
     schedule::{
-        is_apply_deferred, ConditionWithAccess, SystemExecutor, SystemSchedule, SystemWithAccess,
+        is_apply_deferred, ApplyDeferred, ConditionWithAccess, SystemExecutor, SystemSchedule,
+        SystemWithAccess,
     },
-    system::{BoxedSystem, RunSystemError, ScheduleSystem},
+    system::{BoxedSystem, RunSystemError, ScheduleSystem, System},
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
 #[cfg(feature = "hotpatching")]
@@ -31,6 +32,7 @@ use super::{
         inline_systems_enabled, InSystem, InlineRun, InlineSettings, Placement, RunTimes,
         ThreadRole,
     },
+    slow_systems::SlowSystemLog,
 };
 
 /// Borrowed data used by the [`MultiThreadedExecutor`].
@@ -45,6 +47,7 @@ struct Environment<'env, 'sys> {
     scope_thread: ThreadId,
     /// The executor for systems with non-`Send` access, if it isn't the one of the scope's thread.
     other_local_executor: Option<&'env ThreadExecutor<'static>>,
+    slow_system_log: Option<SlowSystemLog>,
 }
 
 struct Conditions<'a> {
@@ -66,6 +69,7 @@ impl<'env, 'sys> Environment<'env, 'sys> {
         let inline_settings = executor.inline_settings.unwrap_or(inline_settings);
 
         Environment {
+            slow_system_log: SlowSystemLog::new(schedule),
             executor,
             systems: SyncUnsafeCell::from_mut(schedule.systems.as_mut_slice()).as_slice_of_cells(),
             conditions: SyncUnsafeCell::new(Conditions {
@@ -348,12 +352,19 @@ impl SystemExecutor for MultiThreadedExecutor {
 
         // End the borrows of self and world in environment by copying out the reference to systems.
         let systems = environment.systems;
+        let slow_system_log = environment.slow_system_log;
 
         let state = self.state.get_mut().unwrap();
         if self.apply_final_deferred {
             // Do one final apply buffers after all systems have completed
             // Commands should be applied while on the scope's thread, not the executor's thread
-            let res = apply_deferred(&state.unapplied_systems, systems, world, error_handler);
+            let res = apply_deferred(
+                &state.unapplied_systems,
+                systems,
+                world,
+                error_handler,
+                slow_system_log,
+            );
             if let Err(payload) = res {
                 let panic_payload = self.panic_payload.get_mut().unwrap();
                 *panic_payload = Some(payload);
@@ -453,6 +464,8 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
             unsafe { &mut (*self.environment.systems[system_index].get()).system },
             self.error_handler,
             "System panicked",
+            self.environment.slow_system_log,
+            "system",
         )
     }
 
@@ -888,6 +901,7 @@ impl ExecutorState {
                     context.environment.systems,
                     world,
                     context.error_handler,
+                    context.environment.slow_system_log,
                 );
                 drop(in_system);
                 context.system_completed(system_index, res);
@@ -906,6 +920,8 @@ impl ExecutorState {
                     unsafe { &mut (*system.get()).system },
                     context.error_handler,
                     "Exclusive system panicked",
+                    context.environment.slow_system_log,
+                    "system",
                 );
                 drop(in_system);
                 context.system_completed(system_index, res);
@@ -964,24 +980,36 @@ fn apply_deferred(
     systems: &[SyncUnsafeCell<SystemWithAccess>],
     world: &mut World,
     error_handler: ErrorHandler,
+    slow_system_log: Option<SlowSystemLog>,
 ) -> Result<(), Box<dyn Any + Send>> {
     #[cfg(feature = "trace")]
     let _span = info_span!("apply_deferred").entered();
 
-    for system_index in unapplied_systems.ones() {
-        // SAFETY: none of these systems are running, no other references exist
-        let system = &mut unsafe { &mut *systems[system_index].get() }.system;
-        handle_errors(
-            |system| {
-                system.apply_deferred(world);
-                Ok(())
-            },
-            system,
-            error_handler,
-            "Encountered a panic while applying system buffers",
-        )?;
-    }
-    Ok(())
+    let apply = |world: &mut World| {
+        for system_index in unapplied_systems.ones() {
+            // SAFETY: none of these systems are running, no other references exist
+            let system = &mut unsafe { &mut *systems[system_index].get() }.system;
+            handle_errors(
+                |system| {
+                    system.apply_deferred(world);
+                    Ok(())
+                },
+                system,
+                error_handler,
+                "Encountered a panic while applying system buffers",
+                slow_system_log,
+                "commands of a system",
+            )?;
+        }
+        Ok(())
+    };
+    SlowSystemLog::time(
+        slow_system_log,
+        "sync point",
+        world,
+        |_| ApplyDeferred.name(),
+        apply,
+    )
 }
 
 /// # Safety
@@ -1050,8 +1078,12 @@ fn handle_errors(
     system: &mut BoxedSystem,
     error_handler: ErrorHandler,
     error_message: &str,
+    slow_system_log: Option<SlowSystemLog>,
+    what: &str,
 ) -> Result<(), Box<dyn Any + Send>> {
-    let potential_unwind = std::panic::catch_unwind(AssertUnwindSafe(|| f(system)));
+    let potential_unwind = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        SlowSystemLog::time(slow_system_log, what, system, |system| system.name(), f)
+    }));
     match potential_unwind {
         // Let the error handler handle the panic, passing on any panic it throws
         Err(payload) => std::panic::catch_unwind(AssertUnwindSafe(|| {
