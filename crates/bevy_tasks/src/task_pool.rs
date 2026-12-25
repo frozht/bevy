@@ -4,7 +4,7 @@ use core::{
     marker::PhantomData,
     mem::{self, DropGuard},
     panic::AssertUnwindSafe,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::Poll,
 };
 use std::{
@@ -322,7 +322,7 @@ impl TaskPool {
         T: Send + 'static,
     {
         Self::THREAD_EXECUTOR.with(|scope_executor| {
-            self.scope_with_executor_inner(true, scope_executor, scope_executor, f)
+            self.scope_with_executor_inner(true, false, scope_executor, scope_executor, f)
         })
     }
 
@@ -345,12 +345,46 @@ impl TaskPool {
         F: for<'scope> FnOnce(&'scope Scope<'scope, 'env, T>),
         T: Send + 'static,
     {
+        self.scope_with_executor_or_current(tick_task_pool_executor, false, external_executor, f)
+    }
+
+    /// Like [`TaskPool::scope_with_executor`], but tasks that finish on other threads don't wake
+    /// this one until all of them are finished (or one panicked).
+    ///
+    /// Otherwise the scope waits for one task after the other, and each can wake this thread only
+    /// for it to find out that the next one is still running. This is better for scopes with many
+    /// small tasks.
+    pub fn scope_with_executor_single_wake<'env, F, T>(
+        &self,
+        tick_task_pool_executor: bool,
+        external_executor: Option<&ThreadExecutor>,
+        f: F,
+    ) -> Vec<T>
+    where
+        F: for<'scope> FnOnce(&'scope Scope<'scope, 'env, T>),
+        T: Send + 'static,
+    {
+        self.scope_with_executor_or_current(tick_task_pool_executor, true, external_executor, f)
+    }
+
+    fn scope_with_executor_or_current<'env, F, T>(
+        &self,
+        tick_task_pool_executor: bool,
+        single_wake: bool,
+        external_executor: Option<&ThreadExecutor>,
+        f: F,
+    ) -> Vec<T>
+    where
+        F: for<'scope> FnOnce(&'scope Scope<'scope, 'env, T>),
+        T: Send + 'static,
+    {
         Self::THREAD_EXECUTOR.with(|scope_executor| {
             // If an `external_executor` is passed, use that. Otherwise, get the executor stored
             // in the `THREAD_EXECUTOR` thread local.
             if let Some(external_executor) = external_executor {
                 self.scope_with_executor_inner(
                     tick_task_pool_executor,
+                    single_wake,
                     external_executor,
                     scope_executor,
                     f,
@@ -358,6 +392,7 @@ impl TaskPool {
             } else {
                 self.scope_with_executor_inner(
                     tick_task_pool_executor,
+                    single_wake,
                     scope_executor,
                     scope_executor,
                     f,
@@ -370,6 +405,7 @@ impl TaskPool {
     fn scope_with_executor_inner<'env, F, T>(
         &self,
         tick_task_pool_executor: bool,
+        single_wake: bool,
         external_executor: &ThreadExecutor,
         scope_executor: &ThreadExecutor,
         f: F,
@@ -400,12 +436,17 @@ impl TaskPool {
         let spawned: &'env ConcurrentQueue<
             FallibleTask<Result<T, Box<dyn core::any::Any + Send>>>,
         > = unsafe { mem::transmute(&spawned) };
+        let unfinished = single_wake.then(UnfinishedTasks::default);
+        // SAFETY: As above, all futures must complete in this function so we can change the lifetime
+        let unfinished: Option<&'env UnfinishedTasks> =
+            unsafe { mem::transmute(unfinished.as_ref()) };
 
         let scope = Scope {
             executor,
             external_executor,
             scope_executor,
             spawned,
+            unfinished,
             scope: PhantomData,
             env: PhantomData,
         };
@@ -421,6 +462,9 @@ impl TaskPool {
         } else {
             block_on(async move {
                 let get_results = async {
+                    if let Some(unfinished) = unfinished {
+                        unfinished.wait().await;
+                    }
                     let mut results = Vec::with_capacity(spawned.len());
                     while let Ok(task) = spawned.pop() {
                         if let Some(res) = task.await {
@@ -753,6 +797,59 @@ impl Helpers {
     }
 }
 
+/// Counts the tasks of a scope that aren't finished, to wake the scope's thread only once.
+///
+/// This lives as long as the scope, which doesn't end before every task is completed or dropped.
+#[derive(Debug, Default)]
+struct UnfinishedTasks {
+    count: AtomicUsize,
+    /// Set if any task panicked. The scope then handles that without waiting for the others.
+    panicked: AtomicBool,
+    waiter: AtomicWaker,
+}
+
+impl UnfinishedTasks {
+    /// Waits until there are no unfinished tasks, or one panicked.
+    ///
+    /// Only tasks of the scope can spawn more of them at this point, so the count stays at zero.
+    async fn wait(&self) {
+        let is_done = || {
+            self.count.load(Ordering::Acquire) == 0 || self.panicked.load(Ordering::Acquire)
+        };
+        poll_fn(|cx| {
+            if is_done() {
+                return Poll::Ready(());
+            }
+            self.waiter.register(cx.waker());
+            if is_done() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+/// Counts as one of the [`UnfinishedTasks`] until it is dropped.
+struct UnfinishedTask<'a>(&'a UnfinishedTasks);
+
+impl<'a> UnfinishedTask<'a> {
+    fn new(tasks: &'a UnfinishedTasks) -> Self {
+        tasks.count.fetch_add(1, Ordering::Relaxed);
+        Self(tasks)
+    }
+}
+
+impl Drop for UnfinishedTask<'_> {
+    fn drop(&mut self) {
+        let was_last = self.0.count.fetch_sub(1, Ordering::AcqRel) == 1;
+        if was_last || self.0.panicked.load(Ordering::Acquire) {
+            self.0.waiter.wake();
+        }
+    }
+}
+
 /// A [`TaskPool`] scope for running one or more non-`'static` futures.
 ///
 /// For more information, see [`TaskPool::scope`].
@@ -762,12 +859,30 @@ pub struct Scope<'scope, 'env: 'scope, T> {
     external_executor: &'scope ThreadExecutor<'scope>,
     scope_executor: &'scope ThreadExecutor<'scope>,
     spawned: &'scope ConcurrentQueue<FallibleTask<Result<T, Box<dyn core::any::Any + Send>>>>,
+    /// Set if finished tasks should only wake the scope's thread when it has nothing to wait for.
+    unfinished: Option<&'scope UnfinishedTasks>,
     // make `Scope` invariant over 'scope and 'env
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
 }
 
 impl<'scope, 'env, T: Send + 'scope> Scope<'scope, 'env, T> {
+    /// Catches panics of `f`, and counts it as unfinished until it is done or dropped.
+    fn track<Fut: Future<Output = T> + 'scope + Send>(
+        &self,
+        f: Fut,
+    ) -> impl Future<Output = Result<T, Box<dyn core::any::Any + Send>>> + 'scope + Send {
+        let unfinished = self.unfinished.map(UnfinishedTask::new);
+        async move {
+            let result = AssertUnwindSafe(f).catch_unwind().await;
+            if let (Some(unfinished), Err(_)) = (&unfinished, &result) {
+                unfinished.0.panicked.store(true, Ordering::Release);
+            }
+            drop(unfinished);
+            result
+        }
+    }
+
     /// Spawns a scoped future onto the thread pool. The scope *must* outlive
     /// the provided future. The results of the future will be returned as a part of
     /// [`TaskPool::scope`]'s return value.
@@ -779,7 +894,7 @@ impl<'scope, 'env, T: Send + 'scope> Scope<'scope, 'env, T> {
     pub fn spawn<Fut: Future<Output = T> + 'scope + Send>(&self, f: Fut) {
         let task = self
             .executor
-            .spawn(AssertUnwindSafe(f).catch_unwind())
+            .spawn(self.track(f))
             .fallible();
         // ConcurrentQueue only errors when closed or full, but we never
         // close and use an unbounded queue, so it is safe to unwrap
@@ -795,7 +910,7 @@ impl<'scope, 'env, T: Send + 'scope> Scope<'scope, 'env, T> {
     pub fn spawn_on_scope<Fut: Future<Output = T> + 'scope + Send>(&self, f: Fut) {
         let task = self
             .scope_executor
-            .spawn(AssertUnwindSafe(f).catch_unwind())
+            .spawn(self.track(f))
             .fallible();
         // ConcurrentQueue only errors when closed or full, but we never
         // close and use an unbounded queue, so it is safe to unwrap
@@ -812,7 +927,7 @@ impl<'scope, 'env, T: Send + 'scope> Scope<'scope, 'env, T> {
     pub fn spawn_on_external<Fut: Future<Output = T> + 'scope + Send>(&self, f: Fut) {
         let task = self
             .external_executor
-            .spawn(AssertUnwindSafe(f).catch_unwind())
+            .spawn(self.track(f))
             .fallible();
         // ConcurrentQueue only errors when closed or full, but we never
         // close and use an unbounded queue, so it is safe to unwrap
@@ -865,6 +980,68 @@ mod tests {
 
         assert_eq!(outputs.len(), 100);
         assert_eq!(count.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn unfinished_tasks_wake_once() {
+        struct CountWakes(AtomicUsize);
+        impl alloc::task::Wake for CountWakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
+        let waker = wakes.clone().into();
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        let unfinished = UnfinishedTasks::default();
+        let mut tasks: Vec<_> = (0..10).map(|_| UnfinishedTask::new(&unfinished)).collect();
+        let mut wait = core::pin::pin!(unfinished.wait());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+        let last = tasks.pop();
+        drop(tasks);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(last);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn single_wake_scope_returns_all_results() {
+        let pool = TaskPoolBuilder::new().num_threads(2).build();
+        for _ in 0..200 {
+            let results = pool.scope_with_executor_single_wake(false, None, |scope| {
+                for i in 0..20 {
+                    if i % 5 == 0 {
+                        scope.spawn_on_scope(async move { i });
+                    } else {
+                        scope.spawn(async move { i });
+                    }
+                }
+            });
+            assert_eq!(results, (0..20).collect::<Vec<_>>());
+        }
+        let nested = pool.scope_with_executor_single_wake(false, None, |scope| {
+            scope.spawn(async move {
+                scope.spawn(async { 2 });
+                1
+            });
+        });
+        assert_eq!(nested, [1, 2]);
+    }
+
+    #[test]
+    fn single_wake_scope_does_not_wait_for_others_after_a_panic() {
+        let pool = TaskPoolBuilder::new().num_threads(2).build();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.scope_with_executor_single_wake(false, None, |scope| {
+                scope.spawn(async { panic!("expected") });
+                scope.spawn(core::future::pending::<()>());
+            });
+        }));
+        assert_eq!(result.unwrap_err().downcast_ref(), Some(&"expected"));
     }
 
     #[test]
