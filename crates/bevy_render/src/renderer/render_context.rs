@@ -35,6 +35,9 @@ struct PendingCommandBuffersInner {
 #[derive(Default)]
 struct FinishTimer {
     waits: Vec<Duration>,
+    /// How long the render thread finished encoders while it waited for schedules. This is not part
+    /// of `waits`.
+    in_schedules: Duration,
     encoders: usize,
     started_early: usize,
     last: Option<Duration>,
@@ -44,9 +47,16 @@ impl FinishTimer {
     /// The number of calls that are summarized in one log message.
     const LOG_INTERVAL: usize = 1000;
 
-    fn record(&mut self, wait: Duration, encoders: usize, started_early: usize) {
+    fn record(
+        &mut self,
+        wait: Duration,
+        in_schedules: Duration,
+        encoders: usize,
+        started_early: usize,
+    ) {
         self.last = Some(wait);
         self.waits.push(wait);
+        self.in_schedules += in_schedules;
         self.encoders += encoders;
         self.started_early += started_early;
         if self.waits.len() < Self::LOG_INTERVAL {
@@ -58,15 +68,18 @@ impl FinishTimer {
         let micros = |wait: Duration| wait.as_secs_f64() * 1e6;
         info!(
             "Waited for command encoders to finish: mean {:.0} us, p50 {:.0} us, p99 {:.0} us, \
-            max {:.0} us ({calls} calls, {:.1} encoders each, {:.1} of them started before)",
+            max {:.0} us; finished on the render thread during schedules: mean {:.0} us \
+            ({calls} calls, {:.1} encoders each, {:.1} of them started before)",
             micros(self.waits.iter().sum::<Duration>()) / calls as f64,
             micros(self.waits[calls / 2]),
             micros(self.waits[calls * 99 / 100]),
             micros(self.waits[calls - 1]),
+            micros(self.in_schedules) / calls as f64,
             self.encoders as f64 / calls as f64,
             self.started_early as f64 / calls as f64,
         );
         self.waits.clear();
+        self.in_schedules = Duration::ZERO;
         self.encoders = 0;
         self.started_early = 0;
     }
@@ -145,14 +158,17 @@ impl PendingCommandBuffers {
             .as_mut()
             .filter(|_| encoders > 0)
             .map(|timer| {
-                let started_early = commands
-                    .iter()
-                    .filter(|command| {
-                        matches!(command, PendingCommandBuffer::Finishing(finishing)
-                            if finishing.is_started())
-                    })
-                    .count();
-                (timer, started_early, Instant::now())
+                let mut started_early = 0;
+                let mut in_schedules = Duration::ZERO;
+                for command in commands.iter() {
+                    if let PendingCommandBuffer::Finishing(finishing) = command
+                        && finishing.is_started()
+                    {
+                        started_early += 1;
+                        in_schedules += finishing.render_thread_time();
+                    }
+                }
+                (timer, in_schedules, started_early, Instant::now())
             });
 
         #[cfg(target_family = "wasm")]
@@ -160,8 +176,8 @@ impl PendingCommandBuffers {
         #[cfg(not(target_family = "wasm"))]
         let command_buffers = finish_parallel(commands.drain(..));
 
-        if let Some((timer, started_early, start)) = timer {
-            timer.record(start.elapsed(), encoders, started_early);
+        if let Some((timer, in_schedules, started_early, start)) = timer {
+            timer.record(start.elapsed(), in_schedules, encoders, started_early);
         }
 
         command_buffers
@@ -169,8 +185,10 @@ impl PendingCommandBuffers {
 
     /// How long the last [`PendingCommandBuffers::finish`] that had encoders to finish took.
     ///
-    /// `None` unless the environment variable `BEVY_MEASURE_COMMAND_FINISH` is set. This isn't
-    /// meaningful on wasm, where encoders are finished while they are submitted.
+    /// `None` unless the environment variable `BEVY_MEASURE_COMMAND_FINISH` is set. This doesn't
+    /// include encoders that the render thread finished while it waited for a schedule, which the
+    /// log has a separate figure for. It isn't meaningful on wasm, where encoders are finished while
+    /// they are submitted.
     pub fn last_finish_wait(&self) -> Option<Duration> {
         self.0.finish_timer.as_ref()?.last
     }
@@ -245,7 +263,8 @@ fn finish_parallel(
 
     command_buffers.extend(finished_encoders.into_iter().flatten());
 
-    // Wait for all encoders before propagating a panic.
+    // Wait for all of these before propagating a panic of one of them. If one of the encoders that
+    // were not handed to a `CommandFinisher` panicked, then `batch_scope` has already unwound.
     let finished_encoders: Vec<_> = finishing_encoders
         .into_iter()
         .map(|(index, finishing)| (index, finishing.wait()))

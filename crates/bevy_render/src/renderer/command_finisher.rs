@@ -11,11 +11,11 @@ mod implementation {
     };
     use bevy_ecs::resource::Resource;
     use bevy_platform::{
-        sync::atomic::{AtomicU32, Ordering},
+        sync::atomic::{AtomicU32, AtomicU64, Ordering},
         time::Instant,
     };
     use bevy_tasks::{futures_lite::future::yield_now, ComputeTaskPool, TaskPool, ThreadExecutor};
-    use core::{any::Any, mem, panic::AssertUnwindSafe};
+    use core::{any::Any, mem, panic::AssertUnwindSafe, time::Duration};
     use std::{
         panic::catch_unwind,
         sync::{Condvar, Mutex},
@@ -25,10 +25,12 @@ mod implementation {
     /// Finishes the command encoders of a [`RenderContext`] as soon as its system is done, instead
     /// of when [`PendingCommandBuffers::finish`] is called. The order of submission is the same.
     ///
-    /// Two kinds of threads help. The first is the render thread, which has nothing to do while a
-    /// schedule runs its systems on the [`ComputeTaskPool`]. The others are the workers of that
-    /// pool, except for one, which is left to run the systems. Encoders that nobody has started by
-    /// the time their command buffers are needed are finished then, as they would be without this.
+    /// The workers of the [`ComputeTaskPool`] help, except for two: one is left to run the systems
+    /// that record, and one for the main world. If no more workers may help, then the render thread
+    /// does, as it has nothing to do while a schedule runs its systems on the pool. It finishes one
+    /// encoder at a time, so that it isn't late for the next schedule. Encoders that nobody has
+    /// started by the time their command buffers are needed are finished then, as they would be
+    /// without this.
     ///
     /// This resource only exists if the `multi_threaded` feature is enabled, and not on wasm. All
     /// encoders are finished at the end if it is removed from the render world, or if the
@@ -54,8 +56,9 @@ mod implementation {
     }
 
     impl CommandFinisher {
-        /// Makes the current thread the one that helps first. This should be the thread that runs
-        /// the render schedules, and that calls [`PendingCommandBuffers::finish`] after them.
+        /// Makes the current thread the one that helps if no more workers may. This should be the
+        /// thread that runs the render schedules, and that calls [`PendingCommandBuffers::finish`]
+        /// after them.
         ///
         /// [`PendingCommandBuffers::finish`]: super::super::PendingCommandBuffers::finish
         pub(in super::super) fn set_render_thread(&self) {
@@ -131,6 +134,12 @@ mod implementation {
             self.0.run();
         }
 
+        /// How long the render thread took to finish the encoder while it waited for a schedule.
+        /// This is zero if it was finished by another thread, or not before it was needed.
+        pub fn render_thread_time(&self) -> Duration {
+            Duration::from_nanos(self.0.owner_nanos.load(Ordering::Relaxed))
+        }
+
         /// Waits for the thread that has started to finish the encoder.
         ///
         /// Returns the payload of the panic if that has panicked. This must only be called once,
@@ -154,6 +163,8 @@ mod implementation {
     struct Job<T> {
         state: Mutex<JobState<T>>,
         done: Condvar,
+        /// How long [`JobQueue::help_as_owner`] took to run this.
+        owner_nanos: AtomicU64,
     }
 
     impl<T> Job<T> {
@@ -161,6 +172,7 @@ mod implementation {
             Self {
                 state: Mutex::new(JobState::Queued(Box::new(work))),
                 done: Condvar::new(),
+                owner_nanos: AtomicU64::new(0),
             }
         }
 
@@ -209,10 +221,22 @@ mod implementation {
         jobs: VecDeque<Weak<Job<T>>>,
         /// Runs tasks on the thread that needs the results, whenever that waits for a scope.
         owner_thread: Option<Arc<ThreadExecutor<'static>>>,
-        /// Whether a [`JobQueue::help`] task is queued or running on `owner_thread`.
+        /// Whether a [`JobQueue::help_as_owner`] task is queued or running on `owner_thread`.
         owner_helps: bool,
-        /// The number of [`JobQueue::help`] tasks that are queued or running on the task pool.
+        /// The number of [`JobQueue::help_as_worker`] tasks that are queued or running on the task
+        /// pool.
         workers: usize,
+    }
+
+    impl<T> JobQueueState<T> {
+        fn next_job(&mut self) -> Option<Arc<Job<T>>> {
+            while let Some(job) = self.jobs.pop_front() {
+                if let Some(job) = job.upgrade() {
+                    return Some(job);
+                }
+            }
+            None
+        }
     }
 
     impl<T> Default for JobQueue<T> {
@@ -226,13 +250,11 @@ mod implementation {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum Helper {
-        Owner,
-        Worker,
-    }
-
     impl<T: Send + 'static> JobQueue<T> {
+        /// The number of workers that never help: one for the systems that add jobs, and one for
+        /// the main world, which shares the pool.
+        const RESERVED_WORKERS: usize = 2;
+
         fn set_owner_thread(&self, executor: Arc<ThreadExecutor<'static>>) {
             let mut state = self.0.lock().unwrap();
             if !state
@@ -264,6 +286,13 @@ mod implementation {
                 return job;
             }
 
+            if state.workers + Self::RESERVED_WORKERS < pool.thread_num() {
+                state.workers += 1;
+                drop(state);
+                pool.spawn(self.clone().help_as_worker()).detach();
+                return job;
+            }
+
             // The owner is only idle if this is called from another thread.
             let idle_owner = state
                 .owner_thread
@@ -273,38 +302,45 @@ mod implementation {
             if let Some(owner) = idle_owner {
                 state.owner_helps = true;
                 drop(state);
-                owner.spawn(self.clone().help(Helper::Owner)).detach();
-            } else if state.workers + 1 < pool.thread_num() {
-                state.workers += 1;
-                drop(state);
-                pool.spawn(self.clone().help(Helper::Worker)).detach();
+                let queue = self.clone();
+                owner.spawn(async move { queue.help_as_owner() }).detach();
             }
             job
         }
 
         /// Runs jobs until there are none left.
-        async fn help(self: Arc<Self>, helper: Helper) {
-            while let Some(job) = self.next_job(helper) {
+        async fn help_as_worker(self: Arc<Self>) {
+            loop {
+                let job = {
+                    let mut state = self.0.lock().unwrap();
+                    let Some(job) = state.next_job() else {
+                        state.workers -= 1;
+                        return;
+                    };
+                    job
+                };
                 job.run();
                 drop(job);
-                // Let the thread run the next system first if it is already waiting.
+                // Let the worker run the next system first if it is already waiting.
                 yield_now().await;
             }
         }
 
-        /// Returns a job, or removes the helper if there are none.
-        fn next_job(&self, helper: Helper) -> Option<Arc<Job<T>>> {
-            let mut state = self.0.lock().unwrap();
-            while let Some(job) = state.jobs.pop_front() {
-                if let Some(job) = job.upgrade() {
-                    return Some(job);
-                }
+        /// Runs a single job.
+        ///
+        /// A scope runs all tasks that are queued on its thread before it checks whether it is
+        /// done. If this ran more jobs, even as separate tasks, they would thus delay everything
+        /// that follows the scope, like the schedule of the next view. No other task is queued
+        /// until this is done, so at most one job is left to run when the last system is done.
+        fn help_as_owner(&self) {
+            let job = self.0.lock().unwrap().next_job();
+            if let Some(job) = job {
+                let start = Instant::now();
+                job.run();
+                let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                job.owner_nanos.store(nanos, Ordering::Relaxed);
             }
-            match helper {
-                Helper::Owner => state.owner_helps = false,
-                Helper::Worker => state.workers -= 1,
-            }
-            None
+            self.0.lock().unwrap().owner_helps = false;
         }
     }
 
@@ -312,7 +348,7 @@ mod implementation {
     mod tests {
         use super::*;
         use bevy_tasks::{block_on, TaskPoolBuilder};
-        use core::time::Duration;
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
         use std::{
             sync::{mpsc, Barrier},
             thread::{self, ThreadId},
@@ -324,7 +360,7 @@ mod implementation {
 
         #[test]
         fn workers_run_jobs_before_they_are_needed() {
-            let (queue, pool) = (Arc::new(JobQueue::default()), pool(2));
+            let (queue, pool) = (Arc::new(JobQueue::default()), pool(3));
             let (sender, receiver) = mpsc::channel();
             let job = queue.push(&pool, true, move || {
                 sender.send(()).unwrap();
@@ -338,8 +374,8 @@ mod implementation {
         }
 
         #[test]
-        fn one_worker_is_left_for_systems() {
-            let (queue, pool) = (Arc::new(JobQueue::default()), pool(3));
+        fn two_workers_never_help() {
+            let (queue, pool) = (Arc::new(JobQueue::default()), pool(4));
             let blocked = Arc::new(Barrier::new(3));
             let release = Arc::new(Barrier::new(3));
             let jobs: Vec<_> = (0..10)
@@ -355,8 +391,15 @@ mod implementation {
                 .collect();
             blocked.wait();
 
-            // Two workers are blocked, so this would not return if the last one was as well.
-            block_on(pool.spawn(async {}));
+            // Two workers are blocked. These tasks wait for each other, so this would not return if
+            // another one was as well.
+            let both_run = Arc::new(Barrier::new(2));
+            let tasks = [both_run.clone(), both_run].map(|both_run| {
+                pool.spawn(async move {
+                    both_run.wait();
+                })
+            });
+            tasks.into_iter().for_each(block_on);
             let workers = queue.0.lock().unwrap().workers;
             let started = jobs.iter().filter(|job| job.is_started()).count();
 
@@ -370,13 +413,90 @@ mod implementation {
         }
 
         #[test]
-        fn a_single_worker_is_never_used() {
-            let (queue, pool) = (Arc::new(JobQueue::default()), pool(1));
-            let job = queue.push(&pool, true, || thread::current().id());
-            block_on(pool.spawn(async {}));
-            assert!(!job.is_started());
-            job.run();
-            assert_eq!(job.wait().unwrap(), thread::current().id());
+        fn one_or_two_workers_never_help() {
+            for threads in [1, 2] {
+                let (queue, pool) = (Arc::new(JobQueue::default()), pool(threads));
+                let job = queue.push(&pool, true, || thread::current().id());
+                assert_eq!(queue.0.lock().unwrap().workers, 0);
+                assert!(!job.is_started());
+                job.run();
+                assert_eq!(job.wait().unwrap(), thread::current().id());
+            }
+        }
+
+        #[test]
+        fn owner_thread_only_helps_if_workers_may_not() {
+            let (queue, pool) = (Arc::new(JobQueue::default()), pool(3));
+            queue.set_owner_thread(TaskPool::get_thread_executor());
+            let release = Arc::new(Barrier::new(2));
+            let helpers = || {
+                let state = queue.0.lock().unwrap();
+                (state.workers, state.owner_helps)
+            };
+
+            let (first, second) = thread::scope(|scope| {
+                let system = scope.spawn(|| {
+                    let blocked = release.clone();
+                    let job = queue.push(&pool, true, move || {
+                        blocked.wait();
+                    });
+                    let first = helpers();
+                    let _job = queue.push(&pool, true, || ());
+                    let second = helpers();
+                    // The handle must outlive the job, or no helper would run it.
+                    release.wait();
+                    job.wait().unwrap();
+                    (first, second)
+                });
+                system.join().unwrap()
+            });
+            assert_eq!(first, (1, false));
+            assert_eq!(second, (1, true));
+        }
+
+        #[test]
+        fn owner_thread_is_not_late_for_the_next_schedule() {
+            for threads in [1, 2, 4] {
+                let (queue, pool) = (Arc::new(JobQueue::default()), pool(threads));
+                queue.set_owner_thread(TaskPool::get_thread_executor());
+                let owner = thread::current().id();
+                let recorded = Arc::new(AtomicBool::new(false));
+                let late_jobs = Arc::new(AtomicUsize::new(0));
+
+                let mut jobs = Vec::new();
+                for _ in 0..4 {
+                    recorded.store(false, Ordering::SeqCst);
+                    late_jobs.store(0, Ordering::SeqCst);
+                    let systems = pool.scope_with_executor(false, None, |scope| {
+                        scope.spawn(async {
+                            let jobs: Vec<_> = (0..8)
+                                .map(|_| {
+                                    let (recorded, late_jobs) =
+                                        (recorded.clone(), late_jobs.clone());
+                                    queue.push(&pool, true, move || {
+                                        if thread::current().id() == owner
+                                            && recorded.load(Ordering::SeqCst)
+                                        {
+                                            late_jobs.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        thread::sleep(Duration::from_millis(5));
+                                    })
+                                })
+                                .collect();
+                            recorded.store(true, Ordering::SeqCst);
+                            jobs
+                        });
+                    });
+                    jobs.extend(systems.into_iter().flatten());
+
+                    let late_jobs = late_jobs.load(Ordering::SeqCst);
+                    assert!(late_jobs <= 1, "{late_jobs} jobs with {threads} threads");
+                }
+                jobs.iter().for_each(|job| {
+                    job.run();
+                    job.wait().unwrap();
+                });
+            }
         }
 
         #[test]
@@ -388,13 +508,17 @@ mod implementation {
             // done, so only this thread can run it.
             let ran_on = pool.scope_with_executor(false, None, |scope| {
                 scope.spawn(async {
-                    let job = queue.push(&pool, true, || thread::current().id());
-                    (thread::current().id(), job.wait().unwrap())
+                    let job = queue.push(&pool, true, || {
+                        thread::sleep(Duration::from_millis(1));
+                        thread::current().id()
+                    });
+                    (thread::current().id(), job.wait().unwrap(), job)
                 });
             });
-            let (system, job) = ran_on[0];
-            assert_ne!(system, thread::current().id());
-            assert_eq!(job, thread::current().id());
+            let (system, ran_on, job) = &ran_on[0];
+            assert_ne!(*system, thread::current().id());
+            assert_eq!(*ran_on, thread::current().id());
+            assert!(job.owner_nanos.load(Ordering::Relaxed) >= 1_000_000);
         }
 
         #[test]
@@ -443,7 +567,7 @@ mod implementation {
 
         #[test]
         fn panics_reach_the_thread_that_waits() {
-            let (queue, pool) = (Arc::new(JobQueue::<()>::default()), pool(2));
+            let (queue, pool) = (Arc::new(JobQueue::<()>::default()), pool(3));
             let job = queue.push(&pool, true, || panic!("job panicked"));
             job.run();
             let payload = job.wait().unwrap_err();
@@ -476,7 +600,7 @@ mod implementation {
 #[cfg(any(target_family = "wasm", not(feature = "multi_threaded")))]
 mod implementation {
     use bevy_ecs::resource::Resource;
-    use core::{any::Any, convert::Infallible};
+    use core::{any::Any, convert::Infallible, time::Duration};
     use wgpu::{CommandBuffer, CommandEncoder};
 
     /// Finishes command encoders as soon as they are recorded. This requires the `multi_threaded`
@@ -512,6 +636,10 @@ mod implementation {
 
         #[cfg(not(target_family = "wasm"))]
         pub fn run(&self) {
+            match self.0 {}
+        }
+
+        pub fn render_thread_time(&self) -> Duration {
             match self.0 {}
         }
 
