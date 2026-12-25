@@ -27,7 +27,7 @@ pub static INLINE_SYSTEMS_LIMIT_NS: AtomicU32 = AtomicU32::new(25_000);
 pub static INLINE_SYSTEMS_BATCH_NS: AtomicU32 = AtomicU32::new(1_000);
 
 /// For how many nanoseconds the thread of a schedule runs cheap systems before it looks for other
-/// work that only it can do. Other threads do this four times as long.
+/// work that only it can do. Other threads do this four times as long, including expensive systems.
 #[doc(hidden)]
 pub static INLINE_SYSTEMS_BUDGET_NS: AtomicU32 = AtomicU32::new(50_000);
 
@@ -169,7 +169,8 @@ pub(super) struct InlineRun {
     queue: VecDeque<usize>,
     /// How many more nanoseconds of systems fit into `queue`.
     room_ns: u32,
-    /// Whether this thread can take a system if it has none, even if that is above `room_ns`.
+    /// Whether this thread can take a system if it has none, even if that is above `room_ns`. This
+    /// is the case until its budget is used up.
     can_take_first: bool,
     /// Cheap systems that didn't fit into `queue`, with their estimates.
     overflow: VecDeque<(usize, u32)>,
@@ -210,9 +211,11 @@ impl InlineRun {
     /// Notes that this thread ran a system.
     pub(super) fn ran(&mut self, start: Instant, end: Instant) {
         let was_cheap = (end - start).as_nanos() <= u128::from(self.settings.limit_ns);
-        // The budget is there to limit how long cheap systems hold up others. An expensive system
-        // would have done that anywhere, so what comes after it gets the whole budget.
-        self.since = was_cheap.then(|| (self.since.map_or(start, |(since, _)| since), end));
+        // The budget is there to limit how long cheap systems hold up others. On the scope's
+        // thread, an expensive system only runs if it holds up nothing, so what comes after it gets
+        // the whole budget. But other tasks could be waiting for a worker all the time.
+        let keeps_budget = was_cheap || self.role == ThreadRole::Worker;
+        self.since = keeps_budget.then(|| (self.since.map_or(start, |(since, _)| since), end));
     }
 
     /// Has to be called before [`InlineRun::place`] in every tick.
@@ -261,10 +264,16 @@ impl InlineRun {
     /// `is_alone` tells if only one system is claimed or running in the whole schedule.
     pub(super) fn settle_expensive(&mut self, is_alone: bool) -> Option<usize> {
         let system_index = self.expensive.take()?;
-        // A worker without anything else to do would take a spawned task next anyway. The scope's
-        // thread has to be there for exclusive systems and those that need the main thread, but
-        // none can become ready as long as this is the only system that is running.
-        if self.queue.is_empty() && (is_alone || self.role == ThreadRole::Worker) {
+        let can_run_here = match self.role {
+            // A worker would take a spawned task next anyway. Once its budget is used up, it lets
+            // the tasks go first that already wait for it, which can be those of other schedules.
+            ThreadRole::Worker => self.can_take_first,
+            // This thread has to be there for exclusive systems and those that need the main
+            // thread, but none can become ready as long as this is the only system that is running.
+            ThreadRole::Scope => is_alone,
+            ThreadRole::Busy => false,
+        };
+        if self.queue.is_empty() && can_run_here {
             self.queue.push_back(system_index);
             None
         } else {
@@ -380,12 +389,40 @@ mod tests {
             }
             assert_eq!(ran, chain);
 
-            // An expensive system starts a new budget.
+            // An expensive system starts a new budget, except on a worker.
             run.next_batch();
             run.ran(at(1_000), at(2_000));
             run.update_room(&run_times);
             run.place(0, &run_times);
-            assert!(run.has_next_system());
+            assert_eq!(run.has_next_system(), role == ThreadRole::Scope);
+        }
+    }
+
+    #[test]
+    fn workers_run_expensive_systems_until_the_budget_is_used_up() {
+        let run_times = RunTimes::new(1);
+        run_times.record(0, Duration::from_micros(60));
+        let start = Instant::now();
+        let at = |micros| start + Duration::from_micros(micros);
+
+        for is_alone in [true, false] {
+            let mut run = InlineRun::new(SETTINGS, ThreadRole::Worker, Vec::new());
+            let mut ran = 0;
+            loop {
+                run.update_room(&run_times);
+                assert!(run.place(0, &run_times) == Placement::Taken);
+                let spawn = run.settle_expensive(is_alone);
+                if run.next_system().is_none() {
+                    assert_eq!(spawn, Some(0));
+                    break;
+                }
+                assert_eq!(spawn, None);
+                run.ran(at(ran * 60), at((ran + 1) * 60));
+                ran += 1;
+                assert!(ran < 100);
+            }
+            // The budget of a worker is 200 us.
+            assert_eq!(ran, 4);
         }
     }
 }
