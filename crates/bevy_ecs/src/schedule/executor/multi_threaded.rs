@@ -337,7 +337,8 @@ impl SystemExecutor for MultiThreadedExecutor {
                     scope,
                     error_handler,
                 };
-                context.run_inline(Vec::new());
+                // SAFETY: No systems are passed.
+                unsafe { context.run_inline(Vec::new()) };
             });
         } else {
             task_pool.scope_with_executor(false, thread_executor, |scope| {
@@ -399,7 +400,8 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
     fn system_completed(&self, system_index: usize, res: Result<(), Box<dyn Any + Send>>) {
         self.report_completion(system_index, res);
         if self.environment.inline_settings.is_some() {
-            self.run_inline(Vec::new());
+            // SAFETY: No systems are passed.
+            unsafe { self.run_inline(Vec::new()) };
         } else {
             self.tick_executor(None);
         }
@@ -423,9 +425,15 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
     /// Runs the systems in `claimed`, and then those that the current thread finds ready and that
     /// aren't worth waking another thread. Tasks are spawned for the others.
     ///
-    /// `claimed` must consist of systems that the executor state lists as running, but which are
-    /// not. Without any, this starts by looking for ready systems.
-    fn run_inline(&self, claimed: Vec<usize>) {
+    /// The systems in `claimed` are those that the executor state lists as running, but which no
+    /// thread has started. Without any, this starts by looking for ready systems.
+    ///
+    /// # Safety
+    /// For every system in `claimed`, until this reports it as completed:
+    /// - Nothing else runs or borrows the system, and it isn't in `claimed` twice.
+    /// - The system must not be exclusive.
+    /// - `world_cell` must have permission to access the world data used by the system.
+    unsafe fn run_inline(&self, claimed: Vec<usize>) {
         let Some(settings) = self.environment.inline_settings else {
             unreachable!("systems only run inline if there are settings for it");
         };
@@ -435,8 +443,9 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
         }
         while let Some(system_index) = run.next_system() {
             let start = Instant::now();
-            // SAFETY: The system was claimed for this thread, so it isn't running, and no systems
-            // with conflicting access are. Exclusive systems are never claimed for an `InlineRun`.
+            // SAFETY: Either the caller passed the system and ensures this, or `tick_executor` added
+            // it to `run`. Then it was claimed for this thread, so it isn't running, and no systems
+            // with conflicting access are. Exclusive systems are never added.
             let res = unsafe { self.run_system(system_index) };
             let end = Instant::now();
             run.ran(start, end);
@@ -751,7 +760,9 @@ impl ExecutorState {
             #[cfg(test)]
             context.environment.executor.count_spawned_task();
             let context = *context;
-            let task = async move { context.run_inline(batch) };
+            // SAFETY: Ensured by the caller. `batch` was claimed in this tick and taken out of
+            // `inline_run`, so only this task runs it, and conflicting systems wait until then.
+            let task = async move { unsafe { context.run_inline(batch) } };
             if core::mem::take(&mut continue_on_scope) {
                 context.scope.spawn_on_scope(task);
             } else {
@@ -877,9 +888,10 @@ impl ExecutorState {
 
         if system_meta.is_send && context.environment.inline_settings.is_some() {
             let claimed = Vec::from([system_index]);
-            context
-                .scope
-                .spawn(async move { context.run_inline(claimed) });
+            // SAFETY: Ensured by the caller. The system stays claimed until this task has run it, so
+            // no systems with conflicting access start before that.
+            let task = async move { unsafe { context.run_inline(claimed) } };
+            context.scope.spawn(task);
             return;
         }
 
