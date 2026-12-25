@@ -951,8 +951,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicBool, AtomicI32};
-    use std::sync::{Barrier, OnceLock};
+    use core::{
+        sync::atomic::{AtomicBool, AtomicI32},
+        time::Duration,
+    };
+    use std::sync::{mpsc::channel, Barrier, OnceLock};
 
     #[test]
     fn test_spawn() {
@@ -1042,6 +1045,58 @@ mod tests {
             });
         }));
         assert_eq!(result.unwrap_err().downcast_ref(), Some(&"expected"));
+    }
+
+    /// Tasks can borrow from the caller of a scope, and count themselves in its [`UnfinishedTasks`].
+    /// So a panic must not leave the scope before the futures of all tasks are dropped, even of
+    /// those that no thread has started.
+    #[test]
+    fn panicking_scope_waits_until_queued_tasks_are_dropped() {
+        struct CountDrop<'a>(&'a AtomicUsize);
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                // A scope that doesn't wait would return in the meantime.
+                thread::sleep(Duration::from_millis(5));
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for (single_wake, panic_in_task) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let pool = TaskPoolBuilder::new().num_threads(1).build();
+            let (started, is_started) = channel();
+            let (panicking, is_panicking) = channel();
+            // Keeps the only worker busy until the scope had the time to cancel its tasks.
+            pool.spawn(async move {
+                started.send(()).unwrap();
+                is_panicking.recv().unwrap();
+                thread::sleep(Duration::from_millis(50));
+            })
+            .detach();
+            is_started.recv().unwrap();
+
+            let dropped = AtomicUsize::new(0);
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                pool.scope_with_executor_or_current(false, single_wake, None, |scope| {
+                    for _ in 0..5 {
+                        let count_drop = CountDrop(&dropped);
+                        scope.spawn(async move { drop(count_drop) });
+                    }
+                    let panic = move || {
+                        panicking.send(()).unwrap();
+                        panic!("expected");
+                    };
+                    if panic_in_task {
+                        scope.spawn_on_scope(async move { panic() });
+                    } else {
+                        panic();
+                    }
+                });
+            }));
+            assert_eq!(dropped.load(Ordering::Relaxed), 5);
+            assert_eq!(result.unwrap_err().downcast_ref(), Some(&"expected"));
+        }
     }
 
     #[test]
