@@ -1,6 +1,6 @@
 [package]
 name = "bevy_reflect2_macros"
-version = "0.20.1"
+version = "0.20.0-dev"
 description = "Bevy Reflect Macros"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -19,7 +19,7 @@ auto_register_inventory = ["auto_register"]
 auto_register_static = ["auto_register", "dep:uuid"]
 
 [dependencies]
-bevy_macro_utils = { path = "../../bevy_macro_utils", version = "0.20.1" }
+bevy_macro_utils = { path = "../../bevy_macro_utils", version = "0.20.0-dev" }
 
 syn = { version = "3", features = ["full", "extra-traits"] }
 quote = "1.0"
