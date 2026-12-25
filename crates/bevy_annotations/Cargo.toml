@@ -1,6 +1,6 @@
 [package]
 name = "bevy_annotations"
-version = "0.20.0-dev"
+version = "0.20.1"
 edition = "2024"
 description = "Well-known reflection annotations for Bevy tools such as inspectors and editors"
 homepage = "https://bevy.org"

@@ -1,6 +1,6 @@
 [package]
 name = "bevy_reflect2"
-version = "0.20.0-dev"
+version = "0.20.1"
 edition = "2024"
 description = "Dynamically interact with Rust types"
 homepage = "https://bevy.org"
@@ -48,12 +48,12 @@ serde = ["dep:serde", "dep:erased-serde"]
 critical-section = ["bevy_platform/critical-section"]
 
 [dependencies]
-bevy_reflect2_macros = { path = "macros", version = "0.20.0-dev" }
-bevy_platform = { path = "../bevy_platform", version = "0.20.0-dev", default-features = false, features = [
+bevy_reflect2_macros = { path = "macros", version = "0.20.1" }
+bevy_platform = { path = "../bevy_platform", version = "0.20.1", default-features = false, features = [
   "alloc",
 ] }
-bevy_ptr = { path = "../bevy_ptr", version = "0.20.0-dev" }
-bevy_utils = { path = "../bevy_utils", version = "0.20.0-dev", default-features = false }
+bevy_ptr = { path = "../bevy_ptr", version = "0.20.1" }
+bevy_utils = { path = "../bevy_utils", version = "0.20.1", default-features = false }
 
 thiserror = { version = "2", default-features = false }
 erased-serde = { version = "0.4", default-features = false, features = [
