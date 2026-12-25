@@ -6,7 +6,7 @@ use concurrent_queue::ConcurrentQueue;
 use core::{any::Any, panic::AssertUnwindSafe};
 use fixedbitset::FixedBitSet;
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread::{self, ThreadId},
 };
 
@@ -199,7 +199,8 @@ impl Default for MultiThreadedExecutor {
 
 impl SystemExecutor for MultiThreadedExecutor {
     fn init(&mut self, schedule: &SystemSchedule) {
-        let state = self.state.get_mut().unwrap();
+        // If a tick panicked, the next run resets the rest of the state.
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         // pre-allocate space
         let sys_count = schedule.system_ids.len();
         let set_count = schedule.set_ids.len();
@@ -289,6 +290,9 @@ impl SystemExecutor for MultiThreadedExecutor {
         _skip_systems: Option<&FixedBitSet>,
         error_handler: ErrorHandler,
     ) {
+        if self.state.is_poisoned() {
+            self.reset_after_panic_in_tick();
+        }
         let state = self.state.get_mut().unwrap();
         // reset counts
         if schedule.systems.is_empty() {
@@ -524,6 +528,23 @@ impl MultiThreadedExecutor {
             #[cfg(feature = "trace")]
             executor_span: info_span!("multithreaded executor"),
         }
+    }
+
+    /// Forgets the last run, which ended in the middle of a tick. This happens if the error handler
+    /// of a run condition panics.
+    #[cold]
+    fn reset_after_panic_in_tick(&mut self) {
+        self.state.clear_poison();
+        let state = self.state.get_mut().unwrap();
+        state.local_thread_running = false;
+        state.exclusive_running = false;
+        state.running_systems.clear();
+        state.evaluated_sets.clear();
+        state.skipped_systems.clear();
+        state.completed_systems.clear();
+        // Systems could still complete after the panic.
+        while self.system_completion.pop().is_ok() {}
+        *self.panic_payload.get_mut().unwrap() = None;
     }
 
     #[cfg(test)]
@@ -1276,6 +1297,59 @@ mod tests {
         assert_eq!(runs.load(Relaxed), 1);
         schedule.run(&mut world);
         assert_eq!(runs.load(Relaxed), 2);
+    }
+
+    /// The error handler panics while the state is locked if a run condition panics.
+    #[test]
+    fn schedule_runs_again_after_a_panic_in_a_run_condition() {
+        for settings in [INLINE, None] {
+            let (mut schedule, _) = inline_schedule(settings);
+            let panics = Arc::new(AtomicBool::new(false));
+            let runs = Arc::new(AtomicUsize::new(0));
+            let count = || {
+                let runs = runs.clone();
+                move || {
+                    runs.fetch_add(1, Relaxed);
+                }
+            };
+            let panics_in_condition = panics.clone();
+            schedule.add_systems((
+                count(),
+                (
+                    count(),
+                    count().run_if(move || {
+                        assert!(!panics_in_condition.load(Relaxed), "expected");
+                        true
+                    }),
+                    count(),
+                    |_: &mut World| {},
+                    count(),
+                )
+                    .chain(),
+            ));
+
+            let mut world = World::new();
+            for run in 0..20 {
+                panics.store(run % 2 == 0, Relaxed);
+                runs.store(0, Relaxed);
+                let result = catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world)));
+                if run % 2 == 0 {
+                    result.unwrap_err();
+                } else {
+                    result.unwrap();
+                    assert_eq!(runs.load(Relaxed), 5);
+                }
+            }
+
+            // Another system makes the executor start over, also right after a panic.
+            panics.store(true, Relaxed);
+            catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world))).unwrap_err();
+            panics.store(false, Relaxed);
+            schedule.add_systems(count());
+            runs.store(0, Relaxed);
+            schedule.run(&mut world);
+            assert_eq!(runs.load(Relaxed), 6);
+        }
     }
 
     /// Larger groups than by default, so that a few cheap systems don't need another thread.
