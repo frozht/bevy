@@ -39,6 +39,8 @@ pub struct TextNodeFlags {
     needs_recompute: bool,
     /// The most recently installed fixed measure for non-wrapping text.
     no_wrap_measure: Option<Vec2>,
+    /// The scale factor of the render target when the text was last measured.
+    measured_scale_factor: f32,
 }
 
 impl Default for TextNodeFlags {
@@ -47,6 +49,7 @@ impl Default for TextNodeFlags {
             needs_measure_fn: true,
             needs_recompute: true,
             no_wrap_measure: None,
+            measured_scale_factor: 0.,
         }
     }
 }
@@ -276,7 +279,7 @@ impl Measure for TextMeasure {
 /// A `Measure` is used by the UI's layout algorithm to determine the appropriate amount of space
 /// to provide for the text given the fonts, the text itself and the constraints of the layout.
 ///
-/// * Measures are regenerated on changes to either [`ComputedTextBlock`] or [`ComputedUiRenderTargetInfo`].
+/// * Measures are regenerated on changes to [`ComputedTextBlock`] or to the scale factor of [`ComputedUiRenderTargetInfo`].
 /// * Changes that only modify the colors of a `Text` do not require a new `Measure`. This system
 ///   is only able to detect that a `Text` component has changed and will regenerate the `Measure` on
 ///   color changes. This can be expensive, particularly for large blocks of text, and the [`bypass_change_detection`](bevy_ecs::change_detection::DetectChangesMut::bypass_change_detection)
@@ -292,7 +295,6 @@ pub fn measure_text_system(
             &mut TextNodeFlags,
             &mut ComputedTextBlock,
             Ref<ComputedUiRenderTargetInfo>,
-            &ComputedNode,
         ),
         With<Node>,
     >,
@@ -311,13 +313,13 @@ pub fn measure_text_system(
         mut text_flags,
         mut computed,
         computed_target,
-        computed_node,
     ) in &mut text_query
     {
         // Note: the ComputedTextBlock::needs_rerender bool is cleared in create_text_measure().
-        // 1e-5 epsilon to ignore tiny scale factor float errors
-        if !(1e-5
-            < (computed_target.scale_factor() - computed_node.inverse_scale_factor.recip()).abs()
+        // The scale factor is compared with the one the text was last measured at, not with the
+        // one in `ComputedNode`: that is only written once the node has a layout, so a text without
+        // one would be measured again every frame.
+        if !(computed_target.scale_factor() != text_flags.measured_scale_factor
             || computed.needs_rerender(computed_target.is_changed(), rem_size.is_changed())
             || text.is_changed()
             || text_flags.needs_measure_fn
@@ -325,6 +327,7 @@ pub fn measure_text_system(
         {
             continue;
         }
+        text_flags.measured_scale_factor = computed_target.scale_factor();
 
         match text_pipeline.create_text_measure(
             entity,

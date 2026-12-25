@@ -194,6 +194,16 @@ impl ComputedLayout {
         Some((selected_layout, unrounded_size))
     }
 
+    /// Give a hidden node that was never rounded an empty rounded layout.
+    ///
+    /// `Taffy` doesn't round the out-of-flow descendants of a hidden node, or an out-of-flow node that is hidden itself.
+    /// Without a rounded layout such a node would count as not laid out, and dirty its whole tree each time it is visited.
+    fn set_hidden(&mut self) {
+        if self.rounded.is_none() {
+            self.set_rounded(Layout::with_order(0));
+        }
+    }
+
     /// Get the UI children for this Node, by `NodeId`.
     /// This is the subset of a `Node` entity's children that also have a `Node` component and should be visible to `Taffy`,
     /// merged with any `Node`'s hoisted up to replace a [`GhostNode`] ancestor.
@@ -559,6 +569,12 @@ impl<'a> UiLayoutTree<'a, '_, '_> {
         &self.layout(node_id).ui_children
     }
 
+    fn compute_hidden_layout(&mut self, node_id: NodeId) -> LayoutOutput {
+        let output = compute_hidden_layout(self, node_id);
+        self.layout_mut(node_id).set_hidden();
+        output
+    }
+
     #[inline(always)]
     fn compute_child_layout_with_context(
         &mut self,
@@ -567,7 +583,7 @@ impl<'a> UiLayoutTree<'a, '_, '_> {
         block_ctx: Option<&mut taffy::BlockContext<'_>>,
     ) -> LayoutOutput {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
-            return compute_hidden_layout(self, node_id);
+            return self.compute_hidden_layout(node_id);
         }
 
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
@@ -575,7 +591,7 @@ impl<'a> UiLayoutTree<'a, '_, '_> {
             let style = tree.style(node_id);
 
             let mut output = match (style.display, has_children) {
-                (Display::None, _) => compute_hidden_layout(tree, node_id),
+                (Display::None, _) => tree.compute_hidden_layout(node_id),
                 (Display::Block, true) => compute_block_layout(tree, node_id, inputs, block_ctx),
                 (Display::Flex, true) => compute_flexbox_layout(tree, node_id, inputs),
                 (Display::Grid, true) => compute_grid_layout(tree, node_id, inputs),
@@ -644,8 +660,14 @@ impl<'tree, 'w, 's> LayoutPartialTree for UiLayoutTree<'tree, 'w, 's> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
+        // `Layout::order` isn't used by `bevy_ui`. For a hidden child Taffy first stores its order among its siblings
+        // and then zero, so with the order kept every layout of its parent would look like a change.
+        let layout = Layout {
+            order: 0,
+            ..*layout
+        };
         self.layout_changed |=
-            self.layout_mut(node_id).set_unrounded(*layout) && node_id != VIEWPORT_NODE_ID;
+            self.layout_mut(node_id).set_unrounded(layout) && node_id != VIEWPORT_NODE_ID;
     }
 
     fn compute_child_layout(&mut self, node_id: NodeId, inputs: LayoutInput) -> LayoutOutput {

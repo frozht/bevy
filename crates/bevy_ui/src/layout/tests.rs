@@ -4144,6 +4144,7 @@ fn setup_ui_text_test_app() -> App {
         .add_systems(
             PostUpdate,
             (
+                bevy_text::detect_text_needs_rerender.before(crate::widget::measure_text_system),
                 crate::widget::measure_text_system
                     .after(PropagateSet::<ComputedUiRenderTargetInfo>::default())
                     .before(sync_taffy_styles_with_nodes),
@@ -4251,4 +4252,204 @@ fn flattened_node_should_move_when_sibling_is_resized() {
         .x;
 
     assert!(x1 != x2);
+}
+
+/// Spawns a full size root with a visible text and a text in a hidden, absolutely positioned box, each in its own box.
+/// Returns the root, the visible text and the hidden box and its text.
+fn spawn_visible_and_hidden_text(app: &mut App) -> (Entity, Entity, Entity, Entity) {
+    let font = TextFont::default()
+        .with_family("Fira Mono")
+        .with_font_size(16.);
+    let box_node = Node {
+        position_type: PositionType::Absolute,
+        ..default()
+    };
+    let world = app.world_mut();
+    let visible = world.spawn((Text::new("visible"), font.clone())).id();
+    let hidden = world.spawn((Text::new("hidden"), font)).id();
+    let visible_box = world.spawn(box_node.clone()).add_child(visible).id();
+    let hidden_box = world
+        .spawn(Node {
+            display: Display::None,
+            ..box_node
+        })
+        .add_child(hidden)
+        .id();
+    let root = world
+        .spawn(Node {
+            width: percent(100.),
+            height: percent(100.),
+            ..default()
+        })
+        .add_children(&[visible_box, hidden_box])
+        .id();
+    // The first update measures and lays out everything, the second has to be idle already.
+    app.update();
+    (root, visible, hidden_box, hidden)
+}
+
+fn last_changed<C: Component>(app: &App, entity: Entity) -> bevy_ecs::change_detection::Tick {
+    app.world()
+        .entity(entity)
+        .get_ref::<C>()
+        .unwrap()
+        .last_changed()
+}
+
+#[test]
+fn unchanged_text_is_not_measured_or_laid_out_again() {
+    let mut app = setup_ui_text_test_app();
+    app.insert_resource(UiScale(4. / 3.));
+    let (root, visible, _, hidden) = spawn_visible_and_hidden_text(&mut app);
+
+    let ticks = |app: &App| {
+        [visible, hidden].map(|text| {
+            (
+                last_changed::<bevy_text::ComputedTextBlock>(app, text),
+                last_changed::<bevy_text::TextLayoutInfo>(app, text),
+                last_changed::<ContentSize>(app, text),
+                last_changed::<ComputedNode>(app, text),
+            )
+        })
+    };
+    let before = (ticks(&app), last_changed::<UiTreeDirty>(&app, root));
+    for _ in 0..3 {
+        app.update();
+        assert_eq!((ticks(&app), last_changed::<UiTreeDirty>(&app, root)), before);
+    }
+}
+
+#[test]
+fn only_the_changed_text_is_measured() {
+    let mut app = setup_ui_text_test_app();
+    app.insert_resource(UiScale(4. / 3.));
+    let (_, visible, _, hidden) = spawn_visible_and_hidden_text(&mut app);
+
+    for (changed, other) in [(visible, hidden), (hidden, visible)] {
+        let before = [changed, other]
+            .map(|text| last_changed::<bevy_text::ComputedTextBlock>(&app, text));
+        app.world_mut().get_mut::<Text>(changed).unwrap().0 = "another text".into();
+        app.update();
+        let after = [changed, other]
+            .map(|text| last_changed::<bevy_text::ComputedTextBlock>(&app, text));
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+    }
+}
+
+#[test]
+fn text_follows_font_size_ui_scale_and_window_size() {
+    let mut app = setup_ui_text_test_app();
+    let (root, visible, _, hidden) = spawn_visible_and_hidden_text(&mut app);
+    let size = |app: &App, entity| app.world().get::<ComputedNode>(entity).unwrap().size;
+    let measured_scale = |app: &App, text| {
+        app.world()
+            .get::<bevy_text::ComputedTextBlock>(text)
+            .unwrap()
+            .buffer()
+            .scale()
+    };
+    let first = size(&app, visible);
+    assert!(first.x > 0. && first.y > 0.);
+
+    app.world_mut()
+        .get_mut::<TextFont>(visible)
+        .unwrap()
+        .font_size = bevy_text::FontSize::Px(32.);
+    app.update();
+    let large = size(&app, visible);
+    assert!(large.x > 1.8 * first.x && large.y > 1.8 * first.y);
+
+    app.insert_resource(UiScale(2.));
+    app.update();
+    let scaled = size(&app, visible);
+    assert!(scaled.x > 1.8 * large.x && scaled.y > 1.8 * large.y);
+    assert_eq!(measured_scale(&app, visible), 2.);
+    assert_eq!(measured_scale(&app, hidden), 2.);
+
+    // A font size relative to the window is measured again when the window is resized.
+    app.world_mut()
+        .get_mut::<TextFont>(visible)
+        .unwrap()
+        .font_size = bevy_text::FontSize::Vw(1.);
+    app.update();
+    let narrow = size(&app, visible);
+    let resized = UVec2::new(3 * TARGET_WIDTH, 2 * TARGET_HEIGHT);
+    {
+        let world = app.world_mut();
+        let mut camera = world.query::<&mut Camera>().single_mut(world).unwrap();
+        camera.viewport.as_mut().unwrap().physical_size = resized;
+        camera.computed.target_info.as_mut().unwrap().physical_size = resized;
+    }
+    app.update();
+    assert_eq!(size(&app, root), resized.as_vec2());
+    assert!(size(&app, visible).x > 2.5 * narrow.x);
+}
+
+#[test]
+fn moving_a_node_moves_its_text_without_measuring_it() {
+    let mut app = setup_ui_text_test_app();
+    app.insert_resource(UiScale(2.));
+    let (_, visible, _, hidden) = spawn_visible_and_hidden_text(&mut app);
+    let measured = |app: &App| {
+        [visible, hidden].map(|text| last_changed::<bevy_text::ComputedTextBlock>(app, text))
+    };
+    let place = |app: &App| {
+        app.world()
+            .get::<UiGlobalTransform>(visible)
+            .unwrap()
+            .translation
+    };
+    // With a width of its own the box doesn't shrink to the room its place leaves, which would measure the text.
+    let holder = app.world().get::<ChildOf>(visible).unwrap().parent();
+    app.world_mut().get_mut::<Node>(holder).unwrap().width = px(100.);
+    app.update();
+    let (ticks, from) = (measured(&app), place(&app));
+
+    app.world_mut().get_mut::<Node>(holder).unwrap().left = px(30.);
+    app.update();
+    // (`left` was auto: the box was at the left edge.)
+    assert_eq!(place(&app), from + Vec2::new(60., 0.));
+    assert_eq!(measured(&app), ticks);
+}
+
+#[test]
+fn hidden_out_of_flow_nodes_do_not_dirty_their_tree() {
+    let mut app = setup_ui_text_test_app();
+    app.insert_resource(UiScale(2.));
+    let (root, visible, hidden_box, hidden) = spawn_visible_and_hidden_text(&mut app);
+
+    for node in [hidden_box, hidden] {
+        assert!(app.world().get::<ComputedLayout>(node).unwrap().has_layout());
+        let computed = app.world().get::<ComputedNode>(node).unwrap();
+        assert_eq!(computed.size, Vec2::ZERO);
+        assert_eq!(computed.inverse_scale_factor, 0.5);
+    }
+
+    // A new root makes the next update walk every tree.
+    app.world_mut().spawn(Node::default());
+    app.update();
+    let layout = app.world().get::<ComputedLayout>(root).unwrap();
+    assert!(!layout.subtree_dirty() && !layout.layout_dirty());
+
+    // Laid out again with the same result, no node's layout changes.
+    app.world_mut()
+        .get_mut::<Node>(root)
+        .unwrap()
+        .set_changed();
+    app.update();
+    for node in [root, visible, hidden_box, hidden] {
+        assert!(!app
+            .world()
+            .get::<ComputedLayout>(node)
+            .unwrap()
+            .layout_dirty());
+    }
+
+    // Shown, the box has the size of its text.
+    app.world_mut().get_mut::<Node>(hidden_box).unwrap().display = Display::Flex;
+    app.update();
+    let size = |node| app.world().get::<ComputedNode>(node).unwrap().size;
+    assert!(size(hidden).x > 0. && size(hidden).y > 0.);
+    assert_eq!(size(hidden_box), size(hidden));
 }
