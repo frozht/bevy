@@ -302,17 +302,17 @@ impl SystemExecutor for MultiThreadedExecutor {
             state.unapplied_systems.clear();
         }
 
-        // check to see if there was a panic
-        let payload = self.panic_payload.get_mut().unwrap();
-        if let Some(payload) = payload.take() {
-            std::panic::resume_unwind(payload);
-        }
-
         debug_assert!(state.ready_systems.is_clear());
         debug_assert!(state.running_systems.is_clear());
         state.evaluated_sets.clear();
         state.skipped_systems.clear();
         state.completed_systems.clear();
+
+        // check to see if there was a panic, now that the state is ready for the next run
+        let payload = self.panic_payload.get_mut().unwrap();
+        if let Some(payload) = payload.take() {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     fn set_apply_final_deferred(&mut self, value: bool) {
@@ -904,8 +904,9 @@ mod tests {
     use alloc::string::String;
     use core::{
         panic::AssertUnwindSafe,
-        sync::atomic::{AtomicBool, Ordering::Relaxed},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     };
+    use bevy_platform::sync::Arc;
     use std::panic::catch_unwind;
 
     use crate::{
@@ -1007,6 +1008,34 @@ mod tests {
         schedule.set_executor(MultiThreadedExecutor::new());
         schedule.add_systems(((|_: Commands| {}), |_: Commands| {}).chain());
         schedule.run(&mut world);
+    }
+
+    #[test]
+    fn dependents_run_again_after_a_panic() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.set_executor(MultiThreadedExecutor::new());
+        let mut panics = true;
+        let count = runs.clone();
+        schedule.add_systems(
+            (
+                move || {
+                    if core::mem::take(&mut panics) {
+                        panic!("expected");
+                    }
+                },
+                move || {
+                    count.fetch_add(1, Relaxed);
+                },
+            )
+                .chain(),
+        );
+
+        catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world))).unwrap_err();
+        assert_eq!(runs.load(Relaxed), 1);
+        schedule.run(&mut world);
+        assert_eq!(runs.load(Relaxed), 2);
     }
 
     #[test]
